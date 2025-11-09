@@ -6,7 +6,6 @@ authors = ["liv <liv.helen.vage@cern.ch>"]
 readme = "README.md"
 packages = [
     { include = "rl_tracking", from = "src" },
-    { include = "track_propagation", from = "src" },
 ]
 
 [tool.poetry.dependencies]
@@ -19,6 +18,7 @@ trackml = {git = "https://github.com/LAL/trackml-library"}
 wandb = "^0.19.3"
 gymnasium = "^1.0.0"
 numba = "^0.61.0"
+track_propagation = { path = "../track_propagation", develop = true }
 
 [build-system]
 requires = ["poetry-core"]
