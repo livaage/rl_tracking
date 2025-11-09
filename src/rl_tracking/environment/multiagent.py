@@ -178,17 +178,30 @@ class MultiAgent:
             hit_features_list.append(hit_features)
             hit_mask_list.append(hit_mask)
         
+        state_truth_info = getattr(self.env, "current_truth_info", [])
+        if isinstance(state_truth_info, list):
+            state_truth_info = [
+                info.copy() if isinstance(info, dict) else {}
+                for info in state_truth_info
+            ]
+        else:
+            state_truth_info = [{} for _ in range(self.num_agents)]
+
         # Step environment with all actions
         next_states, rewards, dones, next_info = self.env.step(actions)
         
         # Extract next hit features
         next_hit_features_list = []
         next_hit_mask_list = []
-        if next_info and 'agents' in next_info:
+        if next_info and "agents" in next_info:
             for agent_idx in range(self.num_agents):
-                agent_info = next_info['agents'][agent_idx]
-                next_hit_features = agent_info.get('hit_features', np.zeros((20, 4), dtype=np.float32))
-                next_hit_mask = agent_info.get('hit_mask', np.zeros(20, dtype=bool))
+                agent_info = next_info["agents"][agent_idx]
+                next_hit_features = agent_info.get(
+                    "hit_features", np.zeros((20, 4), dtype=np.float32)
+                )
+                next_hit_mask = agent_info.get(
+                    "hit_mask", np.zeros(20, dtype=bool)
+                )
                 next_hit_features_list.append(next_hit_features)
                 next_hit_mask_list.append(next_hit_mask)
         else:
@@ -198,22 +211,73 @@ class MultiAgent:
         # Store experiences for all agents in replay buffer
         for agent_idx in range(self.num_agents):
             # Only store experience if agent was active
-            agent_info = info['agents'][agent_idx] if 'agents' in info else {}
-            if agent_info.get('active', False):
-                state = states[agent_idx] if states is not None else np.zeros(self.env.observation_space.shape[0], dtype=np.float32)
+            agent_info = info["agents"][agent_idx] if "agents" in info else {}
+            if agent_info.get("active", False):
+                state = (
+                    states[agent_idx]
+                    if states is not None
+                    else np.zeros(
+                        self.env.observation_space.shape[0], dtype=np.float32
+                    )
+                )
                 action = actions[agent_idx]
-                next_state = next_states[agent_idx] if next_states is not None else np.zeros(self.env.observation_space.shape[0], dtype=np.float32)
+                next_state = (
+                    next_states[agent_idx]
+                    if next_states is not None
+                    else np.zeros(
+                        self.env.observation_space.shape[0], dtype=np.float32
+                    )
+                )
                 reward = rewards[agent_idx]
                 done = dones[agent_idx]
                 hit_features = hit_features_list[agent_idx]
                 next_hit_features = next_hit_features_list[agent_idx]
                 hit_mask = hit_mask_list[agent_idx]
                 next_hit_mask = next_hit_mask_list[agent_idx]
-                
-                self.replay_buffer.append(Experience(
-                    state, action, next_state, reward, done,
-                    hit_features, next_hit_features, hit_mask, next_hit_mask
-                ))
+
+                layer_embedding = agent_info.get("layer_embedding")
+                next_agent_info = (
+                    next_info["agents"][agent_idx]
+                    if next_info and "agents" in next_info
+                    else {}
+                )
+                next_layer_embedding = next_agent_info.get("layer_embedding")
+
+                truth_info = (
+                    state_truth_info[agent_idx]
+                    if agent_idx < len(state_truth_info)
+                    else {}
+                )
+                prop_target = truth_info.get("target_point")
+                prop_mask = bool(truth_info.get("has_truth", False))
+
+                next_truth_info = getattr(self.env, "current_truth_info", [])
+                if isinstance(next_truth_info, list) and agent_idx < len(next_truth_info):
+                    next_truth = next_truth_info[agent_idx] or {}
+                else:
+                    next_truth = {}
+                next_prop_target = next_truth.get("target_point")
+                next_prop_mask = bool(next_truth.get("has_truth", False))
+
+                self.replay_buffer.append(
+                    Experience(
+                        state,
+                        action,
+                        next_state,
+                        reward,
+                        done,
+                        hit_features,
+                        next_hit_features,
+                        hit_mask,
+                        next_hit_mask,
+                        layer_embedding,
+                        next_layer_embedding,
+                        prop_target,
+                        next_prop_target,
+                        prop_mask,
+                        next_prop_mask,
+                    )
+                )
         
         # Update states
         self.states = next_states

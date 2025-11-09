@@ -27,19 +27,25 @@ class RLDataset(IterableDataset):
             return
             
         batch = self.buffer.sample(sample_count)
-        # Handle both old format (5 items) and new format (9 items with hit_features)
-        if len(batch) == 5:
-            states, actions, rewards, dones, new_states = batch
-            for i in range(len(dones)):
-                state = np.asarray(states[i], dtype=np.float32)
-                action = np.asarray(actions[i], dtype=np.int64)
-                reward = np.asarray(rewards[i], dtype=np.float32)
-                done = np.asarray(dones[i], dtype=bool)
-                new_state = np.asarray(new_states[i], dtype=np.float32)
-                yield state, action, reward, done, new_state
-        else:
-            # New format with hit_features
-            states, actions, rewards, dones, new_states, hit_features, next_hit_features, hit_masks, next_hit_masks = batch
+        length = len(batch)
+        if length == 15:
+            (
+                states,
+                actions,
+                new_states,
+                rewards,
+                dones,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+                layer_embeddings,
+                next_layer_embeddings,
+                prop_targets,
+                next_prop_targets,
+                prop_masks,
+                next_prop_masks,
+            ) = batch
             for i in range(len(dones)):
                 state = np.asarray(states[i], dtype=np.float32)
                 action = np.asarray(actions[i], dtype=np.int64)
@@ -50,4 +56,68 @@ class RLDataset(IterableDataset):
                 next_hit_feat = np.asarray(next_hit_features[i], dtype=np.float32)
                 hit_mask = np.asarray(hit_masks[i], dtype=bool)
                 next_hit_mask = np.asarray(next_hit_masks[i], dtype=bool)
-                yield state, action, reward, done, new_state, hit_feat, next_hit_feat, hit_mask, next_hit_mask
+                layer_emb = np.asarray(layer_embeddings[i], dtype=np.float32)
+                next_layer_emb = np.asarray(next_layer_embeddings[i], dtype=np.float32)
+                prop_target = np.asarray(prop_targets[i], dtype=np.float32)
+                next_prop_target = np.asarray(next_prop_targets[i], dtype=np.float32)
+                prop_mask = np.asarray(prop_masks[i], dtype=bool)
+                next_prop_mask = np.asarray(next_prop_masks[i], dtype=bool)
+                yield (
+                    state,
+                    action,
+                    new_state,
+                    reward,
+                    done,
+                    hit_feat,
+                    next_hit_feat,
+                    hit_mask,
+                    next_hit_mask,
+                    layer_emb,
+                    next_layer_emb,
+                    prop_target,
+                    next_prop_target,
+                    prop_mask,
+                    next_prop_mask,
+                )
+        elif length == 9:
+            (
+                states,
+                actions,
+                new_states,
+                rewards,
+                dones,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+            ) = batch
+            for i in range(len(dones)):
+                state = np.asarray(states[i], dtype=np.float32)
+                action = np.asarray(actions[i], dtype=np.int64)
+                reward = np.asarray(rewards[i], dtype=np.float32)
+                done = np.asarray(dones[i], dtype=bool)
+                new_state = np.asarray(new_states[i], dtype=np.float32)
+                hit_feat = np.asarray(hit_features[i], dtype=np.float32)
+                next_hit_feat = np.asarray(next_hit_features[i], dtype=np.float32)
+                hit_mask = np.asarray(hit_masks[i], dtype=bool)
+                next_hit_mask = np.asarray(next_hit_masks[i], dtype=bool)
+                yield (
+                    state,
+                    action,
+                    new_state,
+                    reward,
+                    done,
+                    hit_feat,
+                    next_hit_feat,
+                    hit_mask,
+                    next_hit_mask,
+                )
+        elif length == 5:
+            states, actions, new_states, rewards, dones = batch
+            for i in range(len(dones)):
+                state = np.asarray(states[i], dtype=np.float32)
+                action = np.asarray(actions[i], dtype=np.int64)
+                reward = np.asarray(rewards[i], dtype=np.float32)
+                done = np.asarray(dones[i], dtype=bool)
+                new_state = np.asarray(new_states[i], dtype=np.float32)
+                yield state, action, new_state, reward, done

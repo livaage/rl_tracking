@@ -17,7 +17,7 @@ data:
 
 # Model Hyperparameters
 model:
-  batch_size: 32
+  batch_size: 128
   lr: 0.0005  # Moderate learning rate - balance between stability and speed
   gamma: 0.99
   sync_rate: 10  # How often to update target network
@@ -26,13 +26,17 @@ model:
   eps_last_frame: 5000  # Reduced from 10000 - faster transition to exploitation
   eps_start: 1.0
   eps_end: 0.01  # Reduced exploration at end (was 0.05) to better exploit learned policy
-  episode_length: 200
+  episode_length: 100
   warm_start_steps: 2000  # Increased from 1000 to populate buffer better
+  propagation_loss_weight: 0.5
+  prop_teacher_forcing_steps: 4000
+  val_max_steps: 5
+  lr_scheduler_monitor: "train_loss"
 
 # Environment Filters
 environment:
   particle_filters:
-    pt: 0.5
+    pt: 2
     nhits_min: 4
     nhits_max: 20
   hit_filters: {}  # No hit filtering by default
@@ -59,10 +63,10 @@ trainer:
       save_last: true  # Also save the last checkpoint
     early_stopping:
       monitor: "val_hit_accuracy"  # Monitor validation accuracy (with epsilon=0, tracks true policy quality)
-      mode: "max"  # Stop when accuracy stops increasing
-      patience: 50  # Wait 50 validation checks before stopping
+      mode: "min"  # Stop when accuracy stops increasing
+      patience: 1000  # Wait 50 validation checks before stopping
       min_delta: 0.001  # Minimum improvement to count as progress
-      check_val_every_n_epoch: 1  # Check validation every epoch
+      check_val_every_n_epoch: 5  # Check validation every epoch
 
 # Wandb Configuration
 wandb:

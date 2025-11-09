@@ -1,21 +1,29 @@
 """Training script for DQN model with configuration file support."""
-from pathlib import Path
 import argparse
-import shutil
-import secrets
+import os
 import re
+import secrets
+import shutil
 from datetime import datetime
+from pathlib import Path
+
+import torch
 from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping
 from pytorch_lightning import Trainer
 from pytorch_lightning.loggers import WandbLogger
+
+DEFAULT_TRACKML_DIR = Path(
+    "/scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/codalab-data/part_1"
+)
+DEFAULT_GEOMETRY_DIR = (Path(__file__).resolve().parent.parent / "geometry").resolve()
+
+os.environ.setdefault("TRACK_PROPAGATION_GEOMETRY_DIR", str(DEFAULT_GEOMETRY_DIR))
 
 from rl_tracking.lightning_modules.dqn import DQNLightning
 from rl_tracking.preprocessing.hit_candidates import EventProcessor
 from rl_tracking.utils.stream_loading import TrackingDataModule
 from rl_tracking.utils.config_loader import load_config
 from rl_tracking.utils.data_paths import resolve_data_directories
-
-DEFAULT_TRACKML_DIR = Path("/scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/codalab-data/part_1")
 
 
 def main(config_path: str | Path):
@@ -88,6 +96,16 @@ def main(config_path: str | Path):
         hit_filters=hit_filters,
         use_distance_reward=use_distance_reward,
         use_truth_path_plan=use_truth_path_plan,
+        propagation_loss_weight=model_config.get(
+            'propagation_loss_weight', 0.1
+        ),
+        prop_teacher_forcing_steps=model_config.get(
+            'prop_teacher_forcing_steps', 0
+        ),
+        val_max_steps=model_config.get('val_max_steps', 20),
+        lr_scheduler_monitor=model_config.get(
+            'lr_scheduler_monitor', 'val_loss'
+        ),
     )
     
     # Extract wandb configuration (needed for checkpoint directory name)
@@ -146,13 +164,19 @@ def main(config_path: str | Path):
     shutil.copy2(config_path, config_dest)
     print(f"Saved config to {config_dest}")
     
-    # Early stopping callback - stop if validation accuracy doesn't improve
-    # Use validation accuracy since it's evaluated with epsilon=0 (pure exploitation)
-    # This tracks actual policy quality, not just reduced exploration
+    # Early stopping callback with sensible defaults.
+    es_monitor = early_stopping_config.get('monitor')
+    if not es_monitor or es_monitor == 'val_hit_accuracy':
+        # Fallback to val_loss when no explicit monitor is provided or when accuracy metrics are unavailable
+        es_monitor = 'val_loss'
+    es_mode = early_stopping_config.get('mode')
+    if not es_mode:
+        es_mode = "max" if "acc" in es_monitor or "accuracy" in es_monitor else "min"
+
     early_stopping_callback = EarlyStopping(
-        monitor=early_stopping_config.get('monitor', 'val_hit_accuracy'),
-        mode=early_stopping_config.get('mode', 'max'),  # Stop when accuracy stops increasing
-        patience=early_stopping_config.get('patience', 50),  # Wait 50 validation checks
+        monitor=es_monitor,
+        mode=es_mode,
+        patience=early_stopping_config.get('patience', 200),  # Wait 50 validation checks
         min_delta=early_stopping_config.get('min_delta', 0.001),  # Minimum change to qualify as improvement
         verbose=True,
     )
@@ -181,11 +205,25 @@ def main(config_path: str | Path):
         "check_val_every_n_epoch": early_stopping_config.get('check_val_every_n_epoch', 1),
     }
 
+    accelerator = trainer_kwargs["accelerator"]
+    accelerator = accelerator or "auto"
+    accelerator = accelerator.lower() if isinstance(accelerator, str) else accelerator
+
+    if accelerator in {"gpu", "cuda"} and not torch.cuda.is_available():
+        print("⚠️  Requested GPU accelerator but no GPUs are available. Falling back to CPU.")
+        accelerator = "cpu"
+
+    trainer_kwargs["accelerator"] = accelerator
+
     devices = trainer_config.get('devices')
-    if devices is None and trainer_kwargs["accelerator"] in {'gpu', 'cuda'}:
-        devices = 1
-    if devices is not None:
-        trainer_kwargs["devices"] = devices
+    if accelerator in {'gpu', 'cuda'}:
+        if devices is None:
+            devices = 1
+        if devices is not None:
+            trainer_kwargs["devices"] = devices
+    else:
+        # Remove GPU-specific devices configuration when running on CPU/other accelerators
+        trainer_kwargs.pop("devices", None)
 
     precision = trainer_config.get('precision')
     if precision is not None:

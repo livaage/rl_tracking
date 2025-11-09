@@ -1,4 +1,5 @@
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -64,15 +65,23 @@ class TrackingEnv:
         self.distance_count = 0
         
         self.load_next_file()  # Load the first file
-        self.observation_space = Box(low=0, high=120, shape=(4,), dtype=np.float32)  # [z, r, x, y]
-        self.action_space = Discrete(3)  # Actions: 0=best hit, 1=second best, 2=third best
+        self.observation_space = Box(
+            low=-np.inf,
+            high=np.inf,
+            shape=(4,),
+            dtype=np.float32,
+        )  # [z, r, x, y]
+        self.action_space = Discrete(20)  # Select among up to 20 candidates
         self.hit_number = 0
         
         # Store current comp_hits and rewards for action selection
         self.current_comp_hits = None
-        self.current_rewards = None
         self.current_info = {}
-        
+        self.current_truth_info = {}
+        self.current_layer_hits = None
+        self.current_target_layer = None
+        self.max_hits = 20
+
         # Track accuracy metrics
         self.total_selections = 0
         self.correct_selections = 0
@@ -86,6 +95,22 @@ class TrackingEnv:
         self.last_selected_hit_correct = False
         self.last_selected_hit_layer = None
         self.last_selected_hit_correct_hits_df = None
+
+        physics_dir = Path(__file__).resolve().parent.parent / "physics"
+        layer_info_path = physics_dir / "layer_info.csv"
+        if layer_info_path.exists():
+            try:
+                self.layer_info = pd.read_csv(
+                    layer_info_path, index_col=0, header=[0, 1]
+                )
+            except Exception:
+                logger.warning(
+                    "Unable to load layer_info.csv; layer embeddings "
+                    "will be zeros."
+                )
+                self.layer_info = None
+        else:
+            self.layer_info = None
 
     def _apply_particle_selections(self):
         """Select particles based on criteria, keeping them separate from hit filtering."""
@@ -177,7 +202,9 @@ class TrackingEnv:
             self.particle_index = 0
         if self.all_hits is None:
             self.current_comp_hits = None
-            self.current_rewards = None
+            self.current_truth_info = {}
+            self.current_layer_hits = None
+            self.current_target_layer = None
             return None, {}  # No more data
 
         #if self.hit_number > len(self.current_track):
@@ -185,7 +212,9 @@ class TrackingEnv:
         self.hit_number = 0
         # Reset comp_hits storage
         self.current_comp_hits = None
-        self.current_rewards = None
+        self.current_truth_info = {}
+        self.current_layer_hits = None
+        self.current_target_layer = None
         # Reset accuracy tracking for new episode
         episode_accuracy = self.correct_selections / self.total_selections if self.total_selections > 0 else 0.0
         if self.total_selections > 0:
@@ -208,286 +237,237 @@ class TrackingEnv:
         logger.info(f"Loading track for particle {current_pid} with {len(self.current_track)} hits")
         self.helix = Helix(self.current_track, use_truth_path_plan=self.use_truth_path_plan)
         logger.debug(f"Helix start position: x={self.helix.x:.2f}, y={self.helix.y:.2f}, z={self.helix.z:.2f}")
+        initial_layer = getattr(self.helix, "initial_start_layer", None)
+        if initial_layer is None and len(self.current_track) > 0:
+            initial_layer = float(self.current_track.iloc[0]["unique_layer_id"])
+        if initial_layer is not None:
+            self.helix.current_layer = float(initial_layer)
 
     def get_current_state(self):
         """Return the current step's data."""
-        # Check if path_plan is complete (more reliable than hit_number vs track length)
-        # The path_plan determines which layers we should explore
         if self.helix is None or len(self.current_track) == 0:
             return None, {}
-        
-        # Check if we've exhausted the path plan
-        unexplored_layers = self.helix.path_plan[self.helix.path_plan > self.helix.current_layer]
+
+        unexplored_layers = self.helix.path_plan[
+            self.helix.path_plan > self.helix.current_layer
+        ]
         if len(unexplored_layers) == 0:
-            # No more layers in path plan - track is complete
             return None, {}
-        
-        # For backward compatibility, still check hit_number (but path_plan is primary)
+
         if self.hit_number >= len(self.current_track):
             return None, {}
-        
-        current_pos = self.current_track.iloc[self.hit_number][['z', 'r']] if self.hit_number < len(self.current_track) else self.current_track.iloc[-1][['z', 'r']]
-        # Wrap the DataFrame in HitHolder - use ALL hits for hit finding
-        hit_holder = HitHolder(self.all_hits)
-        comp_hits, rewards, done, correct_in_comp, correct_is_best = (
-            self.helix.propagate_one_layer(hit_holder, use_distance_reward=self.use_distance_reward, 
-                                         max_layer_skip=self.max_layer_skip, tolerance_r=self.tolerance_r))
-        
-        # Store comp_hits and rewards for action selection in step()
-        self.current_comp_hits = comp_hits
-        self.current_rewards = rewards
-        
-        # Track distances if using distance-based reward
-        if self.use_distance_reward and len(comp_hits) > 0:
-            correct_hits_df = self.helix.correct_hits_df_in_layer
-            for i in range(len(comp_hits)):
-                hit = comp_hits.iloc[i]
-                distance = hit_holder.get_distance_to_correct(hit, correct_hits_df)
-                if distance != np.inf:
-                    self.distance_history.append(distance)
-                    self.distance_sum += distance
-                    self.distance_count += 1
-                    
-                    # Print average distance periodically (every 100 measurements)
-                    if self.distance_count % 100 == 0:
-                        avg_distance = self.distance_sum / self.distance_count
-                        logger.info(f"Average distance to correct hits: {avg_distance:.3f} cm (over {self.distance_count} measurements)")
-        
-        # Return state (helix position) and hit features for pointer network
-        # State: current helix position [z, r, x, y]
-        if len(comp_hits) > 0:
-            # Use helix's current position (not the first hit)
-            obs = np.array([
-                self.helix.z,
-                self.helix.r0,  # Current r position
-                self.helix.x,
-                self.helix.y
-            ], dtype=np.float32)
+
+        target_layer = None
+        candidate_hits = None
+        for layer_value in unexplored_layers:
+            hits_in_layer = self.all_hits[
+                self.all_hits["unique_layer_id"] == layer_value
+            ]
+            if len(hits_in_layer) > 0:
+                target_layer = float(layer_value)
+                candidate_hits = hits_in_layer.copy()
+                break
+
+        if candidate_hits is None or len(candidate_hits) == 0:
+            return None, {}
+
+        candidate_hits["distance"] = np.sqrt(
+            (candidate_hits["x"] - self.helix.x) ** 2
+            + (candidate_hits["y"] - self.helix.y) ** 2
+            + (candidate_hits["z"] - self.helix.z) ** 2
+        )
+        candidate_hits = candidate_hits.sort_values("distance").reset_index(drop=True)
+
+        num_hits = min(len(candidate_hits), self.max_hits)
+        selected_hits = candidate_hits.iloc[:num_hits].reset_index(drop=True)
+        selected_hits = selected_hits.drop(columns=["distance"], errors="ignore")
+
+        hit_features = np.zeros((self.max_hits, 4), dtype=np.float32)
+        hit_mask = np.zeros(self.max_hits, dtype=bool)
+        for idx in range(num_hits):
+            hit = selected_hits.iloc[idx]
+            hit_features[idx] = np.array(
+                [
+                    float(hit.get("x", 0.0)),
+                    float(hit.get("y", 0.0)),
+                    float(hit.get("z", 0.0)),
+                    float(hit.get("r", 0.0)),
+                ],
+                dtype=np.float32,
+            )
+            hit_mask[idx] = True
+
+        truth_df = self.current_track[
+            self.current_track["unique_layer_id"] == target_layer
+        ].copy()
+        has_truth = len(truth_df) > 0
+        if has_truth:
+            truth_ids = set(int(val) for val in truth_df["hit_id"].values)
+            truth_positions = truth_df[["x", "y", "z"]].values.astype(np.float32)
+            truth_point = truth_positions.mean(axis=0)
         else:
-            # Return current position if no compatible hits
-            obs = np.array([current_pos['z'], current_pos['r'], 0, 0], dtype=np.float32)
-        
-        # Extract hit features for all candidate hits: [num_hits, hit_dim]
-        # Use features: [x, y, z, r] for each hit
-        max_hits = 20  # Maximum number of hits to consider (pad if fewer)
-        hit_dim = 4  # x, y, z, r
-        
-        if len(comp_hits) > 0:
-            # Always truncate to max_hits to ensure consistent shapes
-            num_hits_to_use = min(len(comp_hits), max_hits)
-            hit_features_list = []
-            
-            for idx in range(num_hits_to_use):
-                hit = comp_hits.iloc[idx]
-                hit_feat = np.array([
-                    float(hit.get('x', 0.0)),
-                    float(hit.get('y', 0.0)),
-                    float(hit.get('z', 0.0)),
-                    float(hit.get('r', 0.0))
-                ], dtype=np.float32)
-                
-                # Check for NaN/inf and replace with 0
-                if np.isnan(hit_feat).any() or np.isinf(hit_feat).any():
-                    logger.warning(f"Found NaN/Inf in hit features at idx {idx}, replacing with 0")
-                    hit_feat = np.nan_to_num(hit_feat, nan=0.0, posinf=0.0, neginf=0.0)
-                
-                # Clamp to reasonable values to prevent extreme features
-                hit_feat = np.clip(hit_feat, -1e4, 1e4)
-                
-                hit_features_list.append(hit_feat)
-            
-            # Always pad to exactly max_hits to ensure consistent shapes
-            # Truncate first if we have more than max_hits
-            hit_features_list = hit_features_list[:max_hits]
-            num_hits_to_use = min(num_hits_to_use, max_hits)
-            
-            # Then pad if we have fewer than max_hits
-            while len(hit_features_list) < max_hits:
-                hit_features_list.append(np.zeros(hit_dim, dtype=np.float32))
-            
-            # Final truncation to ensure exactly max_hits
-            hit_features_list = hit_features_list[:max_hits]
-            hit_features = np.array(hit_features_list, dtype=np.float32)  # [max_hits, hit_dim]
-            
-            # Create mask: True for actual hits, False for padding
-            hit_mask = np.array([True] * num_hits_to_use + [False] * (max_hits - num_hits_to_use), dtype=bool)
-            
-            # Ensure mask has exactly max_hits elements
-            assert len(hit_mask) == max_hits, f"Mask length {len(hit_mask)} != max_hits {max_hits}"
-            assert hit_features.shape == (max_hits, hit_dim), f"Hit features shape {hit_features.shape} != ({max_hits}, {hit_dim})"
-        else:
-            # No hits available
-            hit_features = np.zeros((max_hits, hit_dim), dtype=np.float32)
-            hit_mask = np.zeros(max_hits, dtype=bool)
-        
-        # Store correct hit IDs for accuracy tracking
-        correct_hit_ids_set = set()
-        if hasattr(self.helix, 'correct_hit_ids_in_layer'):
-            correct_ids = self.helix.correct_hit_ids_in_layer
-            if isinstance(correct_ids, set):
-                correct_hit_ids_set = correct_ids
-            elif hasattr(correct_ids, '__iter__'):
-                correct_hit_ids_set = set(correct_ids)
-            else:
-                correct_hit_ids_set = {correct_ids} if correct_ids is not None else set()
-        
+            truth_ids = set()
+            truth_positions = np.zeros((0, 3), dtype=np.float32)
+            truth_point = None
+
+        obs = np.array(
+            [self.helix.z, self.helix.r0, self.helix.x, self.helix.y],
+            dtype=np.float32,
+        )
+
+        self.current_layer_hits = selected_hits
+        self.current_comp_hits = selected_hits
+        self.current_target_layer = target_layer
+        self.current_truth_info = {
+            "correct_hit_ids": truth_ids,
+            "truth_hits_df": truth_df,
+            "truth_positions": truth_positions,
+            "target_point": truth_point,
+            "has_truth": has_truth,
+            "correct_in_comp": int(
+                bool(
+                    set(
+                        int(val) for val in selected_hits["hit_id"].values
+                    ).intersection(truth_ids)
+                )
+            ),
+        }
+        self.helix.correct_hits_df_in_layer = truth_df if has_truth else None
+        self.helix.correct_hit_ids_in_layer = truth_ids
+
         info = {
-            'rewards': rewards,
-            'correct_in_comp': correct_in_comp,
-            'correct_is_best': correct_is_best,
-            'num_comp_hits': len(comp_hits),
-            'correct_hit_ids': correct_hit_ids_set,
-            'is_correct': [int(comp_hits.iloc[i]['hit_id']) in correct_hit_ids_set 
-                          for i in range(len(comp_hits))] if len(comp_hits) > 0 else [],
-            'hit_features': hit_features,  # [max_hits, hit_dim]
-            'hit_mask': hit_mask,  # [max_hits] - True for valid hits
+            "num_comp_hits": int(num_hits),
+            "hit_features": hit_features,
+            "hit_mask": hit_mask,
+            "layer_embedding": self._get_layer_embedding(target_layer),
+            "target_layer": target_layer,
+            "hit_ids": self._build_hit_id_list(selected_hits),
         }
         self.current_info = info
-        
         return obs, info
 
     def step(self, action):
         """Take an action and move to the next step.
-        
+
         Args:
-            action: Hit index (0=first hit, 1=second hit, etc.) - selected by pointer network
-        
+            action: Hit index selected by the policy.
+
         Returns:
             next_state, reward, done
         """
-        # Select hit based on action from PREVIOUS state's comp_hits
         reward = 0.0
         selected_hit = None
-        is_correct_selection = False
-        
+        is_correct = False
+
         if self.current_comp_hits is not None and len(self.current_comp_hits) > 0:
-            # Action is the index of the selected hit (from pointer network scoring)
-            action_idx = min(action, len(self.current_comp_hits) - 1)
-            if action_idx < 0:
-                action_idx = 0
+            action_idx = max(0, min(action, len(self.current_comp_hits) - 1))
             selected_hit = self.current_comp_hits.iloc[action_idx]
-            
-            # Get reward for selected hit (from previous state)
-            if isinstance(self.current_rewards, list) and len(self.current_rewards) > action_idx:
-                reward = float(self.current_rewards[action_idx])
-            elif isinstance(self.current_rewards, (int, float)):
-                reward = float(self.current_rewards)
-            else:
-                reward = 0.0
-            
-            # Track if selected hit is correct (for accuracy metrics)
-            selected_hit_id = int(selected_hit['hit_id'])
-            
-            # Get seed hit IDs to exclude from accuracy tracking (matches evaluation logic)
+            selected_hit_id = int(selected_hit["hit_id"])
+
             seed_hit_ids = set()
-            if hasattr(self, 'helix') and self.helix is not None:
-                if hasattr(self.helix, 'seed_hits') and self.helix.seed_hits is not None:
-                    seed_df = self.helix.seed_hits
-                    if isinstance(seed_df, pd.DataFrame) and 'hit_id' in seed_df.columns:
-                        seed_hit_ids = set(seed_df['hit_id'].values.astype(int))
-                    elif isinstance(seed_df, pd.DataFrame) and 'hit_id' in seed_df.index:
-                        seed_hit_ids = set(seed_df.index.values.astype(int))
-            
-            # Get correct hit IDs from the layer where this hit was selected
-            if hasattr(self, 'current_info') and 'correct_hit_ids' in self.current_info:
-                correct_ids = self.current_info['correct_hit_ids']
-            else:
-                # Fallback: use helix's correct hit IDs if available
-                correct_ids = getattr(self.helix, 'correct_hit_ids_in_layer', set())
-            
-            is_correct_selection = selected_hit_id in correct_ids if isinstance(correct_ids, set) else selected_hit_id in list(correct_ids)
-            
-            # Update accuracy tracking - EXCLUDE seed hits to match evaluation
-            # This ensures training accuracy matches evaluation accuracy
-            if selected_hit_id not in seed_hit_ids:
-                self.total_selections += 1
-                if is_correct_selection:
-                    self.correct_selections += 1
-                self.rank_selection_counts[action_idx] += 1
-                if is_correct_selection:
-                    self.rank_correct_counts[action_idx] += 1
-            
-            # Store selected hit for evaluation tracking
-            self.last_selected_hit = selected_hit
-            self.last_selected_hit_id = selected_hit_id
-            self.last_selected_hit_correct = is_correct_selection
-            # Store the layer where this hit was selected (for distance calculation)
-            if hasattr(self, 'helix') and self.helix is not None:
-                # Store the layer from the selected hit itself
-                if isinstance(selected_hit, pd.Series) and 'unique_layer_id' in selected_hit.index:
-                    self.last_selected_hit_layer = float(selected_hit['unique_layer_id'])
-                elif hasattr(selected_hit, 'unique_layer_id'):
-                    self.last_selected_hit_layer = float(selected_hit.unique_layer_id)
+            if hasattr(self.helix, "seed_hits") and self.helix.seed_hits is not None:
+                seed_df = self.helix.seed_hits
+                if isinstance(seed_df, pd.DataFrame) and "hit_id" in seed_df.columns:
+                    seed_hit_ids = set(seed_df["hit_id"].values.astype(int))
+
+            truth_info = self.current_truth_info or {}
+            correct_ids = truth_info.get("correct_hit_ids", set())
+            is_correct = selected_hit_id in correct_ids
+
+            reward = 1.0 if is_correct else 0.0
+            if self.use_distance_reward and truth_info.get("has_truth", False):
+                truth_df = truth_info.get("truth_hits_df")
+                if truth_df is None or len(truth_df) == 0:
+                    distance = np.inf
                 else:
-                    # Fallback: use current layer (but this might be wrong if we've advanced)
-                    self.last_selected_hit_layer = getattr(self.helix, 'current_layer', None)
-                # Store the correct hits for this layer (before we advance)
-                self.last_selected_hit_correct_hits_df = getattr(self.helix, 'correct_hits_df_in_layer', None)
-            else:
-                self.last_selected_hit_layer = None
-                self.last_selected_hit_correct_hits_df = None
-            
-            # Update helix position to selected hit (this is critical for learning!)
-            self.helix.x = float(selected_hit['x'])
-            self.helix.y = float(selected_hit['y'])
-            self.helix.z = float(selected_hit['z'])
-            
-            # Track distance for selected hit
-            if self.use_distance_reward:
-                correct_hits_df = self.helix.correct_hits_df_in_layer
-                distance = HitHolder(self.all_hits).get_distance_to_correct(selected_hit, correct_hits_df)
+                    distance = HitHolder(self.all_hits).get_distance_to_correct(
+                        selected_hit, truth_df
+                    )
                 if distance != np.inf:
                     self.distance_history.append(distance)
                     self.distance_sum += distance
                     self.distance_count += 1
+                    denom = max(self.tolerance_r, 1.0)
+                    reward = max(0.0, 1.0 - distance / denom)
+
+            if selected_hit_id not in seed_hit_ids:
+                self.total_selections += 1
+                if is_correct:
+                    self.correct_selections += 1
+                self.rank_selection_counts[action_idx] += 1
+                if is_correct:
+                    self.rank_correct_counts[action_idx] += 1
+
+            self.last_selected_hit = selected_hit
+            self.last_selected_hit_id = selected_hit_id
+            self.last_selected_hit_correct = is_correct
+            self.last_selected_hit_layer = float(
+                selected_hit.get("unique_layer_id", self.current_target_layer)
+            )
+            self.last_selected_hit_correct_hits_df = truth_info.get("truth_hits_df")
+
+            self.helix.x = float(selected_hit["x"])
+            self.helix.y = float(selected_hit["y"])
+            self.helix.z = float(selected_hit["z"])
+            self.helix.r0 = float(
+                np.sqrt(self.helix.x * self.helix.x + self.helix.y * self.helix.y)
+            )
+            self.helix.current_layer = float(
+                selected_hit.get("unique_layer_id", self.current_target_layer)
+            )
+            self.helix.correct_hits_df_in_layer = truth_info.get("truth_hits_df")
+            self.helix.correct_hit_ids_in_layer = correct_ids
         else:
-            # No compatible hits available from previous state
-            reward = 0.0
-            # Clear selected hit tracking
             self.last_selected_hit = None
             self.last_selected_hit_id = None
             self.last_selected_hit_correct = False
             self.last_selected_hit_layer = None
             self.last_selected_hit_correct_hits_df = None
-        
-        # Move to next step (increment hit_number to progress through layers)
-        # Note: hit_number tracks which layer/step we're on, not necessarily how many hits were selected
+
         self.hit_number += 1
-        
-        # Check if we've finished this track
-        # Primary check: path_plan is complete (more accurate than hit_number vs track length)
-        if self.helix is not None:
-            unexplored_layers = self.helix.path_plan[self.helix.path_plan > self.helix.current_layer]
-            if len(unexplored_layers) == 0:
-                # Path plan exhausted - track is complete
-                done = True
-                next_state = None
-                self.current_comp_hits = None
-                self.current_rewards = None
-                return next_state, reward, done
-        
-        # Secondary check: hit_number exceeds track length (backward compatibility)
-        if self.hit_number >= len(self.current_track):
-            done = True
-            next_state = None
-            self.current_comp_hits = None
-            self.current_rewards = None
-            return next_state, reward, done
-        
-        # Get next state (this will compute new comp_hits for the next step)
-        obs, info = self.get_current_state()
-        
-        # Handle reward from info dict if we didn't get it from action selection
-        if obs is None:
-            reward = 0.0
-            done = True
-            self.current_comp_hits = None
-            self.current_rewards = None
-        else:
-            done = False
+        self.current_layer_hits = None
+        self.current_target_layer = None
+        self.current_truth_info = {}
 
-        return obs, reward, done
+        unexplored_layers = self.helix.path_plan[
+            self.helix.path_plan > self.helix.current_layer
+        ]
+        if len(unexplored_layers) == 0 or self.hit_number >= len(self.current_track):
+            self.current_comp_hits = None
+            return None, reward, True
 
+        next_obs, _ = self.get_current_state()
+        if next_obs is None:
+            self.current_comp_hits = None
+            return None, 0.0, True
+
+        return next_obs, reward, False
+
+    def _build_hit_id_list(self, hits_df):
+        hit_ids = []
+        if hits_df is not None and len(hits_df) > 0:
+            hit_ids = [int(hid) for hid in hits_df["hit_id"].values]
+        while len(hit_ids) < self.max_hits:
+            hit_ids.append(-1)
+        return hit_ids[: self.max_hits]
+
+    def _get_layer_embedding(self, layer_id):
+        if layer_id is None or self.layer_info is None:
+            return np.zeros(5, dtype=np.float32)
+        if layer_id in self.layer_info.index:
+            try:
+                row = self.layer_info.loc[layer_id]
+                z_median = float(row[("z", "median")])
+                r_median = float(row[("r", "median")])
+                z_span = float(row[("z", "max")]) - float(row[("z", "min")])
+                r_span = float(row[("r", "max")]) - float(row[("r", "min")])
+                return np.array(
+                    [layer_id, z_median, r_median, z_span, r_span],
+                    dtype=np.float32,
+                )
+            except Exception:
+                return np.zeros(5, dtype=np.float32)
+        return np.zeros(5, dtype=np.float32)
     def calculate_reward(self, state):
         """Placeholder for reward logic (adjust based on your task)."""
         return 1 if state is not None else 0  # Example: reward for valid step

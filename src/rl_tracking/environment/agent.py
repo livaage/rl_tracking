@@ -1,4 +1,3 @@
-from collections import namedtuple
 from rl_tracking.replay.buffer import ReplayBuffer
 from torch import nn
 import torch
@@ -22,6 +21,7 @@ class Agent:
         self.env = env
         self.replay_buffer = replay_buffer
         self.state, self.info = self.env.reset()
+        self.teacher_forcing_ratio = 0.0
 
     def reset(self) -> None:
         """Resets the environment and updates the state."""
@@ -43,13 +43,14 @@ class Agent:
         
         # Get hit features and mask from info
         info = getattr(self, 'info', {})
-        hit_features = info.get('hit_features', None)
-        hit_mask = info.get('hit_mask', None)
+        hit_features = info.get("hit_features", None)
+        hit_mask = info.get("hit_mask", None)
+        layer_embedding = info.get("layer_embedding", None)
         
         if hit_features is None or hit_mask is None:
             # Fallback to random if info not available
             if np.random.random() < epsilon:
-                return np.random.randint(0, 3)  # Default to 3 actions
+                return np.random.randint(0, self.env.action_space.n)
             return 0
         
         # Ensure hit_features and hit_mask have consistent shapes
@@ -88,6 +89,16 @@ class Agent:
             else:
                 hit_mask = np.pad(hit_mask, (0, max_hits - len(hit_mask)), constant_values=False)
         
+        if layer_embedding is None:
+            layer_embedding = np.zeros(5, dtype=np.float32)
+        layer_embedding = np.asarray(layer_embedding, dtype=np.float32).flatten()
+        if layer_embedding.size < 5:
+            layer_embedding = np.pad(
+                layer_embedding, (0, 5 - layer_embedding.size), constant_values=0.0
+            )
+        else:
+            layer_embedding = layer_embedding[:5]
+
         # Epsilon-greedy: random action
         if np.random.random() < epsilon:
             # Sample from valid hits only
@@ -101,14 +112,23 @@ class Agent:
         state_tensor = torch.tensor(self.state, dtype=torch.float32)
         hit_features_tensor = torch.tensor(hit_features, dtype=torch.float32)
         hit_mask_tensor = torch.tensor(hit_mask, dtype=torch.bool)
+        layer_embedding_tensor = torch.tensor(
+            layer_embedding, dtype=torch.float32
+        )
         
         if device not in ["cpu"]:
             state_tensor = state_tensor.to(device)
             hit_features_tensor = hit_features_tensor.to(device)
             hit_mask_tensor = hit_mask_tensor.to(device)
+            layer_embedding_tensor = layer_embedding_tensor.to(device)
         
         # Get scores for all hits
-        scores = net(state_tensor, hit_features_tensor, mask=hit_mask_tensor)  # [num_hits]
+        scores = net(
+            state_tensor,
+            hit_features_tensor,
+            mask=hit_mask_tensor,
+            layer_embedding=layer_embedding_tensor,
+        )  # [num_hits]
         
         # Select hit with highest score (that's valid)
         # Apply mask: set invalid hits to very negative score
@@ -136,13 +156,38 @@ class Agent:
             reward, done
         """
 
-        action = self.get_action(net, epsilon, device)
+        truth_info = getattr(self.env, "current_truth_info", {}) or {}
+        force_action = None
+        if (
+            self.teacher_forcing_ratio > 0.0
+            and truth_info.get("has_truth", False)
+            and np.random.random() < self.teacher_forcing_ratio
+        ):
+            state_hit_ids = self.info.get("hit_ids") if self.info else None
+            correct_ids = truth_info.get("correct_hit_ids", set())
+            if state_hit_ids and correct_ids:
+                for idx, hit_id in enumerate(state_hit_ids):
+                    if hit_id >= 0 and hit_id in correct_ids and idx < np.count_nonzero(
+                        self.info.get("hit_mask", np.zeros(20, dtype=bool))
+                    ):
+                        force_action = idx
+                        break
+        if force_action is not None:
+            action = force_action
+        else:
+            action = self.get_action(net, epsilon, device)
         state = self.state
         state_info = self.info  # Store info for replay buffer
+        state_truth = truth_info
         
         # Extract hit features and mask from current state info
-        hit_features = state_info.get('hit_features', np.zeros((20, 4), dtype=np.float32))
-        hit_mask = state_info.get('hit_mask', np.zeros(20, dtype=bool))
+        hit_features = state_info.get(
+            "hit_features", np.zeros((20, 4), dtype=np.float32)
+        )
+        hit_mask = state_info.get("hit_mask", np.zeros(20, dtype=bool))
+        layer_embedding = state_info.get("layer_embedding")
+        prop_target = state_truth.get("target_point")
+        prop_mask = bool(state_truth.get("has_truth", False))
         
         # do step in the environment
         next_state, reward, done = self.env.step(action)
@@ -234,10 +279,30 @@ class Agent:
             env._last_termination_info = termination_info
 
         # Store experience with hit features
-        self.replay_buffer.append(Experience(
-            state, action, next_state, reward, done,
-            hit_features, next_hit_features, hit_mask, next_hit_mask
-        ))
+        next_truth = getattr(self.env, "current_truth_info", {}) or {}
+        next_layer_embedding = next_info.get("layer_embedding")
+        next_prop_target = next_truth.get("target_point")
+        next_prop_mask = bool(next_truth.get("has_truth", False))
+
+        self.replay_buffer.append(
+            Experience(
+                state,
+                action,
+                next_state,
+                reward,
+                done,
+                hit_features,
+                next_hit_features,
+                hit_mask,
+                next_hit_mask,
+                layer_embedding,
+                next_layer_embedding,
+                prop_target,
+                next_prop_target,
+                prop_mask,
+                next_prop_mask,
+            )
+        )
 
         self.state = next_state
         self.info = next_info

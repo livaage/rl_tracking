@@ -37,6 +37,10 @@ class DQNLightning(LightningModule):
         hit_filters: dict = None,
         use_distance_reward: bool = False,
         use_truth_path_plan: bool = False,
+        propagation_loss_weight: float = 0.1,
+        prop_teacher_forcing_steps: int = 0,
+        val_max_steps: int = 20,
+        lr_scheduler_monitor: str = "val_loss",
     ) -> None:
         """Basic DQN Model.
 
@@ -92,8 +96,26 @@ class DQNLightning(LightningModule):
         hit_dim = 4
         hidden_dim = 256
         
-        self.net = PointerNetwork(state_dim=state_dim, hit_dim=hit_dim, hidden_dim=hidden_dim)
-        self.target_net = PointerNetwork(state_dim=state_dim, hit_dim=hit_dim, hidden_dim=hidden_dim)
+        self.layer_embedding_dim = 5
+        self.coord_dim = 3
+        self.propagation_loss_weight = propagation_loss_weight
+        self.prop_teacher_forcing_steps = prop_teacher_forcing_steps
+        self.val_max_steps = max(1, int(val_max_steps))
+        self.lr_scheduler_monitor = lr_scheduler_monitor
+        self.net = PointerNetwork(
+            state_dim=state_dim,
+            hit_dim=hit_dim,
+            hidden_dim=hidden_dim,
+            layer_dim=self.layer_embedding_dim,
+            coord_dim=self.coord_dim,
+        )
+        self.target_net = PointerNetwork(
+            state_dim=state_dim,
+            hit_dim=hit_dim,
+            hidden_dim=hidden_dim,
+            layer_dim=self.layer_embedding_dim,
+            coord_dim=self.coord_dim,
+        )
 
         self.buffer = ReplayBuffer(self.hparams.replay_size)
         self.val_buffer = ReplayBuffer(self.hparams.replay_size // 4)  # Smaller validation buffer
@@ -118,6 +140,8 @@ class DQNLightning(LightningModule):
         self.val_agent = Agent(self.val_env, self.val_buffer)
         
         self.agent = Agent(self.env, self.buffer)
+        self.agent.teacher_forcing_ratio = 0.0
+        self.val_agent.teacher_forcing_ratio = 0.0
         
         # CRITICAL SAFEGUARD: Verify that test_dataset is NOT being used during training
         # The test dataset should only be used in evaluate.py for final evaluation
@@ -150,15 +174,22 @@ class DQNLightning(LightningModule):
             steps: number of random steps to populate the buffer with
 
         """
+        prev_ratio = self.agent.teacher_forcing_ratio
+        if self.prop_teacher_forcing_steps > 0:
+            self.agent.teacher_forcing_ratio = 1.0
         for _ in range(steps):
             self.agent.play_step(self.net, epsilon=1.0)
+        self.agent.teacher_forcing_ratio = prev_ratio
     
     def _populate_val_buffer(self, steps: int = 100) -> None:
         """Populate validation buffer with random experiences."""
         # Use validation agent to populate validation buffer
         device = "cpu"  # Use CPU for buffer population
+        prev_ratio = self.val_agent.teacher_forcing_ratio
+        self.val_agent.teacher_forcing_ratio = 0.0
         for _ in range(steps):
             self.val_agent.play_step(self.net, epsilon=1.0, device=device)
+        self.val_agent.teacher_forcing_ratio = prev_ratio
 
     def forward(self, x: Tensor) -> Tensor:
         """Passes in a state x through the network and gets the q_values of each action as an output.
@@ -183,16 +214,55 @@ class DQNLightning(LightningModule):
             loss
 
         """
-        # Unpack batch - now includes hit_features
-        if len(batch) == 5:
-            # Backward compatibility: old format without hit_features
+        # Unpack batch with optional auxiliary fields
+        if len(batch) == 15:
+            (
+                states,
+                actions,
+                rewards,
+                dones,
+                next_states,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+                layer_embeddings,
+                next_layer_embeddings,
+                prop_targets,
+                next_prop_targets,
+                prop_masks,
+                next_prop_masks,
+            ) = batch
+        elif len(batch) == 9:
+            (
+                states,
+                actions,
+                rewards,
+                dones,
+                next_states,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+            ) = batch
+            layer_embeddings = None
+            next_layer_embeddings = None
+            prop_targets = None
+            next_prop_targets = None
+            prop_masks = None
+            next_prop_masks = None
+        else:
             states, actions, rewards, dones, next_states = batch
             hit_features = None
             next_hit_features = None
             hit_masks = None
             next_hit_masks = None
-        else:
-            states, actions, rewards, dones, next_states, hit_features, next_hit_features, hit_masks, next_hit_masks = batch
+            layer_embeddings = None
+            next_layer_embeddings = None
+            prop_targets = None
+            next_prop_targets = None
+            prop_masks = None
+            next_prop_masks = None
 
         # Ensure all tensors have consistent batch dimension
         batch_size = states.shape[0]
@@ -268,7 +338,19 @@ class DQNLightning(LightningModule):
             actions_clamped = actions.long().clamp(0, max_hits - 1)
             
             # Get scores for all hits: [batch_size, max_hits]
-            scores_all = self.net(states, hit_features, mask=hit_masks)  # [batch_size, max_hits]
+            if layer_embeddings is None:
+                layer_embeddings = torch.zeros(
+                    (batch_size, self.layer_embedding_dim),
+                    dtype=states.dtype,
+                    device=states.device,
+                )
+            scores_all, mu, log_var = self.net(
+                states,
+                hit_features,
+                mask=hit_masks,
+                layer_embedding=layer_embeddings,
+                return_aux=True,
+            )
             
             # Check for NaN/inf in scores
             if torch.isnan(scores_all).any():
@@ -354,10 +436,23 @@ class DQNLightning(LightningModule):
             # Check for NaN in extracted values
             if torch.isnan(state_action_values).any():
                 raise ValueError(f"NaN in state_action_values after gather")
+            aux_loss = torch.tensor(0.0, device=states.device)
+            if (
+                prop_targets is not None
+                and prop_masks is not None
+                and self.coord_dim > 0
+            ):
+                mask_float = prop_masks.float().unsqueeze(-1)
+                if mask_float.sum() > 0:
+                    diff = prop_targets - mu
+                    inv_var = torch.exp(-log_var)
+                    nll = 0.5 * ((diff ** 2) * inv_var + log_var)
+                    aux_loss = (nll * mask_float).sum() / mask_float.sum()
         else:
             # Fallback: use old DQN format (shouldn't happen with new architecture)
             scores_all = self.net(states)
             state_action_values = scores_all.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
+            aux_loss = torch.tensor(0.0, device=states.device)
         
         # Log score statistics for all hits (not just selected)
         if self.global_step % 100 == 0:
@@ -384,15 +479,33 @@ class DQNLightning(LightningModule):
                 if next_hit_features.shape[1] != max_hits:
                     if next_hit_features.shape[1] > max_hits:
                         next_hit_features = next_hit_features[:, :max_hits]
-                        next_hit_masks = next_hit_masks[:, :max_hits] if next_hit_masks.shape[1] > max_hits else next_hit_masks
+                        if next_hit_masks.shape[1] > max_hits:
+                            next_hit_masks = next_hit_masks[:, :max_hits]
+                        elif next_hit_masks.shape[1] < max_hits:
+                            pad = torch.zeros(
+                                (batch_size, max_hits - next_hit_masks.shape[1]),
+                                dtype=next_hit_masks.dtype,
+                                device=next_hit_masks.device,
+                            )
+                            next_hit_masks = torch.cat([next_hit_masks, pad], dim=1)
                     else:
                         padding_needed = max_hits - next_hit_features.shape[1]
-                        next_hf_padding = torch.zeros((batch_size, padding_needed, hit_dim),
-                                                      dtype=next_hit_features.dtype, device=next_hit_features.device)
-                        next_hit_features = torch.cat([next_hit_features, next_hf_padding], dim=1)
-                        next_hm_padding = torch.zeros((batch_size, padding_needed),
-                                                       dtype=next_hit_masks.dtype, device=next_hit_masks.device)
-                        next_hit_masks = torch.cat([next_hit_masks, next_hm_padding], dim=1)
+                        next_hf_padding = torch.zeros(
+                            (batch_size, padding_needed, hit_dim),
+                            dtype=next_hit_features.dtype,
+                            device=next_hit_features.device,
+                        )
+                        next_hit_features = torch.cat(
+                            [next_hit_features, next_hf_padding], dim=1
+                        )
+                        next_hm_padding = torch.zeros(
+                            (batch_size, padding_needed),
+                            dtype=next_hit_masks.dtype,
+                            device=next_hit_masks.device,
+                        )
+                        next_hit_masks = torch.cat(
+                            [next_hit_masks, next_hm_padding], dim=1
+                        )
                 
                 if next_hit_features.shape[2] != hit_dim:
                     if next_hit_features.shape[2] > hit_dim:
@@ -401,8 +514,22 @@ class DQNLightning(LightningModule):
                         padding = torch.zeros((batch_size, max_hits, hit_dim - next_hit_features.shape[2]),
                                              dtype=next_hit_features.dtype, device=next_hit_features.device)
                         next_hit_features = torch.cat([next_hit_features, padding], dim=2)
-                
-                next_scores_all = self.target_net(next_states, next_hit_features, mask=next_hit_masks)  # [batch_size, max_hits]
+
+                if next_layer_embeddings is None:
+                    next_layer_embeddings_tensor = torch.zeros(
+                        (batch_size, self.layer_embedding_dim),
+                        dtype=next_states.dtype,
+                        device=next_states.device,
+                    )
+                else:
+                    next_layer_embeddings_tensor = next_layer_embeddings
+
+                next_scores_all = self.target_net(
+                    next_states,
+                    next_hit_features,
+                    mask=next_hit_masks,
+                    layer_embedding=next_layer_embeddings_tensor,
+                )
                 
                 # Get max score for next state (best hit)
                 # Since we use -1e6 instead of -inf for masked hits, we can safely take max
@@ -465,7 +592,9 @@ class DQNLightning(LightningModule):
         # Delta controls the transition point from quadratic to linear
         # Use a larger delta to make it more like MSE for small errors, L1 for large errors
         loss_fn = nn.HuberLoss(delta=10.0)  # Larger delta = more like MSE, less robust to outliers
-        loss = loss_fn(state_action_values, expected_state_action_values)
+        base_loss = loss_fn(state_action_values, expected_state_action_values)
+        aux_term = self.propagation_loss_weight * aux_loss
+        loss = base_loss + aux_term
         
         # Also log the raw MSE to see if it's improving
         mse_loss = nn.MSELoss()(state_action_values, expected_state_action_values)
@@ -508,6 +637,14 @@ class DQNLightning(LightningModule):
                 self.log("learning_q_improvement", float(q_improvement))
                 
                 # Loss trend (smaller is better, tracks actual learning)
+                if prop_masks is not None and torch.is_tensor(prop_masks):
+                    mask_count = float(prop_masks.float().sum().detach().item())
+                    self.log("propagation_mask_count", mask_count)
+                self.log(
+                    "propagation_loss",
+                    float(aux_loss.detach().item()),
+                )
+                self._update_teacher_ratio(aux_loss.detach())
                 self.log("learning_loss_value", float(loss.item()))
         
         return loss
@@ -532,6 +669,10 @@ class DQNLightning(LightningModule):
         device = self.get_device(batch)
         epsilon = self.get_epsilon(self.hparams.eps_start, self.hparams.eps_end, self.hparams.eps_last_frame)
         self.log("epsilon", epsilon)
+
+        teacher_ratio = self._compute_teacher_ratio()
+        self.agent.teacher_forcing_ratio = teacher_ratio
+        self.log("teacher_forcing_ratio", teacher_ratio)
 
         # step through environment with agent
         reward, done = self.agent.play_step(self.net, epsilon, device)
@@ -771,7 +912,7 @@ class DQNLightning(LightningModule):
         
         # Run fresh validation episodes with epsilon=0 (pure exploitation)
         # This gives us true validation performance on held-out events
-        val_steps = 20  # Run a few episodes for validation
+        val_steps = max(1, self.val_max_steps)
         
         val_losses = []
         val_accuracies = []
@@ -802,6 +943,8 @@ class DQNLightning(LightningModule):
             val_predicted_hits_list = []
             val_correct_hits_list = []
             
+            prev_val_ratio = val_agent.teacher_forcing_ratio
+            val_agent.teacher_forcing_ratio = 0.0
             # Run validation episodes
             val_episode_reward = 0
             for step in range(val_steps):
@@ -894,23 +1037,79 @@ class DQNLightning(LightningModule):
                         val_env.total_selections = 0
                         val_env.correct_selections = 0
             
+            val_agent.teacher_forcing_ratio = prev_val_ratio
             # Also compute loss on validation buffer if it has enough samples
             if len(self.val_buffer) >= self.hparams.batch_size:
                 try:
                     val_batch_raw = self.val_buffer.sample(self.hparams.batch_size)
                     # Convert to tensors using our collate logic
-                    val_states_t = torch.tensor(val_batch_raw[0], dtype=torch.float32).to(device)
-                    val_actions_t = torch.tensor(val_batch_raw[1], dtype=torch.int64).to(device)
-                    val_next_states_t = torch.tensor(val_batch_raw[2], dtype=torch.float32).to(device)
-                    val_rewards_t = torch.tensor(val_batch_raw[3], dtype=torch.float32).to(device)
-                    val_dones_t = torch.tensor(val_batch_raw[4], dtype=torch.bool).to(device)
-                    val_hf_t = torch.tensor(val_batch_raw[5], dtype=torch.float32).to(device)
-                    val_nhf_t = torch.tensor(val_batch_raw[6], dtype=torch.float32).to(device)
-                    val_hm_t = torch.tensor(val_batch_raw[7], dtype=torch.bool).to(device)
-                    val_nhm_t = torch.tensor(val_batch_raw[8], dtype=torch.bool).to(device)
-                    
-                    val_batch = (val_states_t, val_actions_t, val_rewards_t, val_dones_t, val_next_states_t,
-                                val_hf_t, val_nhf_t, val_hm_t, val_nhm_t)
+                    if len(val_batch_raw) == 15:
+                        val_states_t = torch.tensor(val_batch_raw[0], dtype=torch.float32).to(device)
+                        val_actions_t = torch.tensor(val_batch_raw[1], dtype=torch.int64).to(device)
+                        val_rewards_t = torch.tensor(val_batch_raw[2], dtype=torch.float32).to(device)
+                        val_dones_t = torch.tensor(val_batch_raw[3], dtype=torch.bool).to(device)
+                        val_next_states_t = torch.tensor(val_batch_raw[4], dtype=torch.float32).to(device)
+                        val_hf_t = torch.tensor(val_batch_raw[5], dtype=torch.float32).to(device)
+                        val_nhf_t = torch.tensor(val_batch_raw[6], dtype=torch.float32).to(device)
+                        val_hm_t = torch.tensor(val_batch_raw[7], dtype=torch.bool).to(device)
+                        val_nhm_t = torch.tensor(val_batch_raw[8], dtype=torch.bool).to(device)
+                        val_layer_emb_t = torch.tensor(val_batch_raw[9], dtype=torch.float32).to(device)
+                        val_next_layer_emb_t = torch.tensor(val_batch_raw[10], dtype=torch.float32).to(device)
+                        val_prop_t = torch.tensor(val_batch_raw[11], dtype=torch.float32).to(device)
+                        val_next_prop_t = torch.tensor(val_batch_raw[12], dtype=torch.float32).to(device)
+                        val_prop_mask_t = torch.tensor(val_batch_raw[13], dtype=torch.bool).to(device)
+                        val_next_prop_mask_t = torch.tensor(val_batch_raw[14], dtype=torch.bool).to(device)
+                        val_batch = (
+                            val_states_t,
+                            val_actions_t,
+                            val_rewards_t,
+                            val_dones_t,
+                            val_next_states_t,
+                            val_hf_t,
+                            val_nhf_t,
+                            val_hm_t,
+                            val_nhm_t,
+                            val_layer_emb_t,
+                            val_next_layer_emb_t,
+                            val_prop_t,
+                            val_next_prop_t,
+                            val_prop_mask_t,
+                            val_next_prop_mask_t,
+                        )
+                    elif len(val_batch_raw) == 9:
+                        val_states_t = torch.tensor(val_batch_raw[0], dtype=torch.float32).to(device)
+                        val_actions_t = torch.tensor(val_batch_raw[1], dtype=torch.int64).to(device)
+                        val_rewards_t = torch.tensor(val_batch_raw[2], dtype=torch.float32).to(device)
+                        val_dones_t = torch.tensor(val_batch_raw[3], dtype=torch.bool).to(device)
+                        val_next_states_t = torch.tensor(val_batch_raw[4], dtype=torch.float32).to(device)
+                        val_hf_t = torch.tensor(val_batch_raw[5], dtype=torch.float32).to(device)
+                        val_nhf_t = torch.tensor(val_batch_raw[6], dtype=torch.float32).to(device)
+                        val_hm_t = torch.tensor(val_batch_raw[7], dtype=torch.bool).to(device)
+                        val_nhm_t = torch.tensor(val_batch_raw[8], dtype=torch.bool).to(device)
+                        val_batch = (
+                            val_states_t,
+                            val_actions_t,
+                            val_rewards_t,
+                            val_dones_t,
+                            val_next_states_t,
+                            val_hf_t,
+                            val_nhf_t,
+                            val_hm_t,
+                            val_nhm_t,
+                        )
+                    else:
+                        val_states_t = torch.tensor(val_batch_raw[0], dtype=torch.float32).to(device)
+                        val_actions_t = torch.tensor(val_batch_raw[1], dtype=torch.int64).to(device)
+                        val_rewards_t = torch.tensor(val_batch_raw[2], dtype=torch.float32).to(device)
+                        val_dones_t = torch.tensor(val_batch_raw[3], dtype=torch.bool).to(device)
+                        val_next_states_t = torch.tensor(val_batch_raw[4], dtype=torch.float32).to(device)
+                        val_batch = (
+                            val_states_t,
+                            val_actions_t,
+                            val_rewards_t,
+                            val_dones_t,
+                            val_next_states_t,
+                        )
                     val_loss = self.dqn_mse_loss(val_batch)
                     val_losses.append(val_loss.item())
                 except Exception as e:
@@ -1028,15 +1227,22 @@ class DQNLightning(LightningModule):
         
         # Add learning rate scheduler to reduce LR when validation plateaus
         # This helps with fine-tuning when learning slows down
+        monitor_metric = getattr(self, "lr_scheduler_monitor", "val_loss")
+        monitor_lower = monitor_metric.lower()
+        if any(key in monitor_lower for key in ["acc", "accuracy", "reward", "purity", "efficiency"]):
+            scheduler_mode = "max"
+        else:
+            scheduler_mode = "min"
+
         scheduler = {
             'scheduler': torch.optim.lr_scheduler.ReduceLROnPlateau(
                 optimizer,
-                mode='min',  # Monitor loss (minimize)
+                mode=scheduler_mode,
                 factor=0.5,  # Reduce LR by half
                 patience=20,  # Wait 20 epochs without improvement
                 min_lr=1e-6,  # Minimum learning rate
             ),
-            'monitor': 'val_loss',  # Monitor validation loss
+            'monitor': monitor_metric,
             'interval': 'epoch',  # Check every epoch
             'frequency': 1,
         }
@@ -1051,16 +1257,56 @@ class DQNLightning(LightningModule):
         
         # Check if batch items are new format (with hit_features) or old format
         first_item = batch[0]
-        if len(first_item) == 5:
-            # Old format: state, action, reward, done, next_state
-            states, actions, rewards, dones, next_states = zip(*batch)
+        if len(first_item) == 15:
+            (
+                states,
+                actions,
+                next_states,
+                rewards,
+                dones,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+                layer_embeddings,
+                next_layer_embeddings,
+                prop_targets,
+                next_prop_targets,
+                prop_masks,
+                next_prop_masks,
+            ) = zip(*batch)
+        elif len(first_item) == 5:
+            # Old format: state, action, next_state, reward, done
+            states, actions, next_states, rewards, dones = zip(*batch)
             hit_features = None
             next_hit_features = None
             hit_masks = None
             next_hit_masks = None
+            layer_embeddings = None
+            next_layer_embeddings = None
+            prop_targets = None
+            next_prop_targets = None
+            prop_masks = None
+            next_prop_masks = None
         else:
             # New format: includes hit_features
-            states, actions, rewards, dones, next_states, hit_features, next_hit_features, hit_masks, next_hit_masks = zip(*batch)
+            (
+                states,
+                actions,
+                next_states,
+                rewards,
+                dones,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+            ) = zip(*batch)
+            layer_embeddings = None
+            next_layer_embeddings = None
+            prop_targets = None
+            next_prop_targets = None
+            prop_masks = None
+            next_prop_masks = None
         
         # Convert each state/next_state to numpy array and ensure shape (4,)
         states_list = []
@@ -1219,12 +1465,126 @@ class DQNLightning(LightningModule):
                     next_hit_masks_array[i] = nhm_arr
             
             hit_features_tensor = torch.tensor(hit_features_array, dtype=torch.float32)
-            next_hit_features_tensor = torch.tensor(next_hit_features_array, dtype=torch.float32)
+            next_hit_features_tensor = torch.tensor(
+                next_hit_features_array, dtype=torch.float32
+            )
             hit_masks_tensor = torch.tensor(hit_masks_array, dtype=torch.bool)
-            next_hit_masks_tensor = torch.tensor(next_hit_masks_array, dtype=torch.bool)
-            
-            return (states_tensor, actions_tensor, rewards_tensor, dones_tensor, next_states_tensor,
-                   hit_features_tensor, next_hit_features_tensor, hit_masks_tensor, next_hit_masks_tensor)
+            next_hit_masks_tensor = torch.tensor(
+                next_hit_masks_array, dtype=torch.bool
+            )
+
+            if layer_embeddings is not None:
+                layer_embeddings_array = np.stack(
+                    [np.asarray(item, dtype=np.float32) for item in layer_embeddings],
+                    axis=0,
+                )
+                next_layer_embeddings_array = np.stack(
+                    [
+                        np.asarray(item, dtype=np.float32)
+                        for item in next_layer_embeddings
+                    ],
+                    axis=0,
+                )
+                prop_targets_array = np.stack(
+                    [np.asarray(item, dtype=np.float32) for item in prop_targets],
+                    axis=0,
+                )
+                next_prop_targets_array = np.stack(
+                    [
+                        np.asarray(item, dtype=np.float32)
+                        for item in next_prop_targets
+                    ],
+                    axis=0,
+                )
+                prop_masks_array = np.asarray(prop_masks, dtype=bool)
+                next_prop_masks_array = np.asarray(next_prop_masks, dtype=bool)
+
+                layer_embeddings_tensor = torch.tensor(
+                    layer_embeddings_array, dtype=torch.float32
+                )
+                next_layer_embeddings_tensor = torch.tensor(
+                    next_layer_embeddings_array, dtype=torch.float32
+                )
+                prop_targets_tensor = torch.tensor(
+                    prop_targets_array, dtype=torch.float32
+                )
+                next_prop_targets_tensor = torch.tensor(
+                    next_prop_targets_array, dtype=torch.float32
+                )
+                prop_masks_tensor = torch.tensor(prop_masks_array, dtype=torch.bool)
+                next_prop_masks_tensor = torch.tensor(
+                    next_prop_masks_array, dtype=torch.bool
+                )
+
+                return (
+                    states_tensor,
+                    actions_tensor,
+                    rewards_tensor,
+                    dones_tensor,
+                    next_states_tensor,
+                    hit_features_tensor,
+                    next_hit_features_tensor,
+                    hit_masks_tensor,
+                    next_hit_masks_tensor,
+                    layer_embeddings_tensor,
+                    next_layer_embeddings_tensor,
+                    prop_targets_tensor,
+                    next_prop_targets_tensor,
+                    prop_masks_tensor,
+                    next_prop_masks_tensor,
+                )
+
+            return (
+                states_tensor,
+                actions_tensor,
+                rewards_tensor,
+                dones_tensor,
+                next_states_tensor,
+                hit_features_tensor,
+                next_hit_features_tensor,
+                hit_masks_tensor,
+                next_hit_masks_tensor,
+            )
+        
+        if layer_embeddings is not None:
+            layer_embeddings_array = np.stack(
+                [np.asarray(item, dtype=np.float32) for item in layer_embeddings],
+                axis=0,
+            )
+            next_layer_embeddings_array = np.stack(
+                [
+                    np.asarray(item, dtype=np.float32)
+                    for item in next_layer_embeddings
+                ],
+                axis=0,
+            )
+            prop_targets_array = np.stack(
+                [np.asarray(item, dtype=np.float32) for item in prop_targets],
+                axis=0,
+            )
+            next_prop_targets_array = np.stack(
+                [
+                    np.asarray(item, dtype=np.float32)
+                    for item in next_prop_targets
+                ],
+                axis=0,
+            )
+            prop_masks_array = np.asarray(prop_masks, dtype=bool)
+            next_prop_masks_array = np.asarray(next_prop_masks, dtype=bool)
+
+            return (
+                states_tensor,
+                actions_tensor,
+                rewards_tensor,
+                dones_tensor,
+                next_states_tensor,
+                torch.tensor(layer_embeddings_array, dtype=torch.float32),
+                torch.tensor(next_layer_embeddings_array, dtype=torch.float32),
+                torch.tensor(prop_targets_array, dtype=torch.float32),
+                torch.tensor(next_prop_targets_array, dtype=torch.float32),
+                torch.tensor(prop_masks_array, dtype=torch.bool),
+                torch.tensor(next_prop_masks_array, dtype=torch.bool),
+            )
         
         return states_tensor, actions_tensor, rewards_tensor, dones_tensor, next_states_tensor
 
@@ -1246,6 +1606,38 @@ class DQNLightning(LightningModule):
         )
         return dataloader
 
+    def _compute_teacher_ratio(self) -> float:
+        """Compute current teacher forcing ratio based on NLL smoothing."""
+        if self.prop_teacher_forcing_steps <= 0:
+            return 0.0
+        if not hasattr(self, "_prop_loss_smooth"):
+            return 1.0
+
+        target_loss = getattr(self, "prop_loss_target", 0.02)
+        tolerance = getattr(self, "prop_loss_tolerance", 0.005)
+        effective_loss = max(self._prop_loss_smooth - target_loss, 0.0)
+        ramp = torch.clamp(
+            torch.tensor(1.0 - effective_loss / max(tolerance, 1e-6)),
+            min=0.0,
+            max=1.0,
+        ).item()
+
+        remaining = max(self.prop_teacher_forcing_steps - self.global_step, 0)
+        step_ramp = remaining / self.prop_teacher_forcing_steps
+
+        return float(max(ramp, step_ramp))
+
+    def _update_teacher_ratio(self, aux_loss: torch.Tensor) -> None:
+        """Update smoothed propagation loss for teacher forcing schedule."""
+        if self.prop_teacher_forcing_steps <= 0:
+            return
+        loss_value = float(aux_loss.detach().item())
+        if not hasattr(self, "_prop_loss_smooth"):
+            self._prop_loss_smooth = loss_value
+        else:
+            alpha = getattr(self, "prop_loss_smoothing", 0.05)
+            self._prop_loss_smooth = (1.0 - alpha) * self._prop_loss_smooth + alpha * loss_value
+
     def train_dataloader(self) -> DataLoader:
         """Get train loader."""
         return self.__dataloader(self.buffer)
@@ -1265,7 +1657,57 @@ class DQNLightning(LightningModule):
             raise ValueError(f"Received single tensor instead of 5-tuple. This means collate_fn wasn't called. "
                            f"Check DataLoader configuration. Tensor shape: {batch.shape}")
         
-        # Handle both old format (5 items) and new format (9 items with hit_features)
+        # Handle batches with auxiliary fields
+        if len(batch) == 15:
+            (
+                states,
+                actions,
+                rewards,
+                dones,
+                next_states,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+                layer_embeddings,
+                next_layer_embeddings,
+                prop_targets,
+                next_prop_targets,
+                prop_masks,
+                next_prop_masks,
+            ) = batch
+            states = states.float().to(device) if states.is_floating_point() and states.dtype != torch.float32 else states.to(device)
+            actions = actions.to(device)
+            rewards = rewards.float().to(device) if rewards.is_floating_point() and rewards.dtype != torch.float32 else rewards.to(device)
+            dones = dones.to(device)
+            next_states = next_states.float().to(device) if next_states.is_floating_point() and next_states.dtype != torch.float32 else next_states.to(device)
+            hit_features = hit_features.float().to(device) if hit_features.is_floating_point() and hit_features.dtype != torch.float32 else hit_features.to(device)
+            next_hit_features = next_hit_features.float().to(device) if next_hit_features.is_floating_point() and next_hit_features.dtype != torch.float32 else next_hit_features.to(device)
+            hit_masks = hit_masks.to(device)
+            next_hit_masks = next_hit_masks.to(device)
+            layer_embeddings = layer_embeddings.float().to(device) if layer_embeddings.is_floating_point() and layer_embeddings.dtype != torch.float32 else layer_embeddings.to(device)
+            next_layer_embeddings = next_layer_embeddings.float().to(device) if next_layer_embeddings.is_floating_point() and next_layer_embeddings.dtype != torch.float32 else next_layer_embeddings.to(device)
+            prop_targets = prop_targets.float().to(device) if prop_targets.is_floating_point() and prop_targets.dtype != torch.float32 else prop_targets.to(device)
+            next_prop_targets = next_prop_targets.float().to(device) if next_prop_targets.is_floating_point() and next_prop_targets.dtype != torch.float32 else next_prop_targets.to(device)
+            prop_masks = prop_masks.to(device)
+            next_prop_masks = next_prop_masks.to(device)
+            return (
+                states,
+                actions,
+                rewards,
+                dones,
+                next_states,
+                hit_features,
+                next_hit_features,
+                hit_masks,
+                next_hit_masks,
+                layer_embeddings,
+                next_layer_embeddings,
+                prop_targets,
+                next_prop_targets,
+                prop_masks,
+                next_prop_masks,
+            )
         if len(batch) == 5:
             states, actions, rewards, dones, next_states = batch
             # Convert float64/other floating types to float32, then move to device
@@ -1275,7 +1717,7 @@ class DQNLightning(LightningModule):
             dones = dones.to(device)
             next_states = next_states.float().to(device) if next_states.is_floating_point() and next_states.dtype != torch.float32 else next_states.to(device)
             return states, actions, rewards, dones, next_states
-        else:
+        elif len(batch) == 9:
             # New format with hit_features
             states, actions, rewards, dones, next_states, hit_features, next_hit_features, hit_masks, next_hit_masks = batch
             # Convert float64/other floating types to float32, then move to device
@@ -1289,6 +1731,8 @@ class DQNLightning(LightningModule):
             hit_masks = hit_masks.to(device)
             next_hit_masks = next_hit_masks.to(device)
             return states, actions, rewards, dones, next_states, hit_features, next_hit_features, hit_masks, next_hit_masks
+        else:
+            raise ValueError(f"Unexpected batch length received: {len(batch)}")
 
     def get_device(self, batch) -> str:
         """Retrieve device currently being used by minibatch."""
