@@ -1,5 +1,5 @@
 from pytorch_lightning import LightningModule
-from rl_tracking.models.pointer_network import PointerNetwork
+from rl_tracking.models.pointer_network import PointerNetwork, SimplePointerNetwork
 from rl_tracking.environment.agent import Agent
 from rl_tracking.environment.tracking_env import TrackingEnv
 from rl_tracking.replay.buffer import ReplayBuffer
@@ -32,13 +32,24 @@ class DQNLightning(LightningModule):
         eps_end: float = 0.01,
         episode_length: int = 200,
         warm_start_steps: int = 1000,
+        perfect_track_bonus: float = 0.0,
+        pointer_network_type: str = "attention",
         particle_filters: dict = None,
         hit_filters: dict = None,
         use_distance_reward: bool = False,
         use_truth_path_plan: bool = False,
         hit_feature_mode: str = "absolute",
         state_feature_mode: str = "full",
+        normalize_state_features: bool = True,
+        distance_to_truth_reward_weight: float = 0.0,
         state_feature_set: str = "default",
+        max_candidates: int = 20,
+        candidate_distance_max: float = 100.0,
+        max_track_abs_eta: float | None = None,
+        max_track_vertex_radius: float | None = None,
+        max_track_vertex_abs_z: float | None = None,
+        min_track_truth_hits: int | None = None,
+        max_track_truth_hits: int | None = None,
     ) -> None:
         """Basic DQN Model.
 
@@ -84,22 +95,48 @@ class DQNLightning(LightningModule):
             deterministic=False,
             hit_feature_mode=hit_feature_mode,
             state_feature_mode=state_feature_mode,
+            normalize_state_features=normalize_state_features,
+            distance_to_truth_reward_weight=distance_to_truth_reward_weight,
+            max_candidates=max_candidates,
+            candidate_distance_max=candidate_distance_max,
+            max_track_abs_eta=max_track_abs_eta,
+            max_track_vertex_radius=max_track_vertex_radius,
+            max_track_vertex_abs_z=max_track_vertex_abs_z,
+            min_track_truth_hits=min_track_truth_hits,
+            max_track_truth_hits=max_track_truth_hits,
+            perfect_track_bonus=perfect_track_bonus,
         )
         setattr(self.env, "context_tag", "train")
         setattr(self.env, "state_feature_set", state_feature_set)
         if hasattr(self.env, "state_feature_metadata"):
             self.env.state_feature_metadata["set"] = state_feature_set
+            self.env.state_feature_metadata["normalized"] = normalize_state_features
         self.state_feature_set = state_feature_set
+        self.normalize_state_features = normalize_state_features
+        self.distance_to_truth_reward_weight = distance_to_truth_reward_weight
 
-        # Use PointerNetwork instead of DQN for feature-based hit selection
+        # Use configurable pointer architecture for feature-based hit selection
         # State dim comes from enriched observation (track context features)
         # Hit dim: hit features [x, y, z, r] = 4
         state_dim = self.env.observation_space.shape[0]
         hit_dim = 4
         hidden_dim = 256
-        
-        self.net = PointerNetwork(state_dim=state_dim, hit_dim=hit_dim, hidden_dim=hidden_dim)
-        self.target_net = PointerNetwork(state_dim=state_dim, hit_dim=hit_dim, hidden_dim=hidden_dim)
+
+        pointer_network_type_normalized = pointer_network_type.lower()
+        if pointer_network_type_normalized not in {"attention", "simple"}:
+            raise ValueError(f"Unsupported pointer_network_type '{pointer_network_type}'. Expected 'attention' or 'simple'.")
+
+        self.pointer_network_type = pointer_network_type_normalized
+
+        if pointer_network_type_normalized == "simple":
+            logger.info("Using SimplePointerNetwork scorer (no attention).")
+            net_class = SimplePointerNetwork
+        else:
+            logger.info("Using attention-based PointerNetwork scorer.")
+            net_class = PointerNetwork
+
+        self.net = net_class(state_dim=state_dim, hit_dim=hit_dim, hidden_dim=hidden_dim)
+        self.target_net = net_class(state_dim=state_dim, hit_dim=hit_dim, hidden_dim=hidden_dim)
 
         self.buffer = ReplayBuffer(self.hparams.replay_size)
         self.val_buffer = ReplayBuffer(self.hparams.replay_size // 4)  # Smaller validation buffer
@@ -122,11 +159,22 @@ class DQNLightning(LightningModule):
             deterministic=True,
             hit_feature_mode=hit_feature_mode,
             state_feature_mode=state_feature_mode,
+            normalize_state_features=normalize_state_features,
+            distance_to_truth_reward_weight=distance_to_truth_reward_weight,
+            max_candidates=max_candidates,
+            candidate_distance_max=candidate_distance_max,
+            max_track_abs_eta=max_track_abs_eta,
+            max_track_vertex_radius=max_track_vertex_radius,
+            max_track_vertex_abs_z=max_track_vertex_abs_z,
+            min_track_truth_hits=min_track_truth_hits,
+            max_track_truth_hits=max_track_truth_hits,
+            perfect_track_bonus=perfect_track_bonus,
         )
         setattr(self.val_env, "context_tag", "val")
         setattr(self.val_env, "state_feature_set", state_feature_set)
         if hasattr(self.val_env, "state_feature_metadata"):
             self.val_env.state_feature_metadata["set"] = state_feature_set
+            self.val_env.state_feature_metadata["normalized"] = normalize_state_features
         self.val_agent = Agent(self.val_env, self.val_buffer)
         
         self.agent = Agent(self.env, self.buffer)

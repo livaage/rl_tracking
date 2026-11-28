@@ -1,0 +1,17 @@
+{
+  "data_root": "/scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/codalab-data",
+  "batch_size": 64,
+  "num_workers": 4,
+  "val_split": 0.2,
+  "max_epochs": 200,
+  "patience": 50,
+  "log_every_n_steps": 10,
+  "seed_pt_min": 0.5,
+  "num_comps": 20,
+  "min_seed_hits": 3,
+  "wandb": {
+    "project": "rl_tracking",
+    "entity": null,
+    "mode": "offline"
+  }
+}

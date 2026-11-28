@@ -95,7 +95,17 @@ class StraightLineTrackingEnv:
         deterministic: bool = False,
         hit_feature_mode: str = "absolute",
         state_feature_mode: str = "full",
-        correct_nonprimary_bonus: float = 0.5,
+        normalize_state_features: bool = True,
+        correct_nonprimary_bonus: float = 0.0,
+        distance_to_truth_reward_weight: float = 0.0,
+        perfect_track_bonus: float = 0.0,
+        max_candidates: int = 20,
+        candidate_distance_max: float = 100.0,
+        max_track_abs_eta: Optional[float] = None,
+        max_track_vertex_radius: Optional[float] = None,
+        max_track_vertex_abs_z: Optional[float] = None,
+        min_track_truth_hits: Optional[int] = None,
+        max_track_truth_hits: Optional[int] = None,
     ):
         self.data_loader = iter(data_loader)
         self.particle_filters = particle_filters or {}
@@ -116,7 +126,10 @@ class StraightLineTrackingEnv:
                 state_feature_mode,
             )
             self.state_feature_mode = "full"
+        self.normalize_state_features = bool(normalize_state_features)
         self.correct_nonprimary_bonus = max(0.0, float(correct_nonprimary_bonus))
+        self.distance_to_truth_reward_weight = max(0.0, float(distance_to_truth_reward_weight))
+        self.perfect_track_bonus = max(0.0, float(perfect_track_bonus))
         self.state_feature_names = (
             STATE_FEATURE_NAMES_FULL
             if self.state_feature_mode == "full"
@@ -124,6 +137,23 @@ class StraightLineTrackingEnv:
         )
         self.state_feature_dim = len(self.state_feature_names)
         self.state_feature_set = getattr(self, "state_feature_set", "unspecified")
+        self.max_candidates = max(1, int(max_candidates))
+        self.candidate_distance_max = float(candidate_distance_max)
+        self.max_track_abs_eta = (
+            float(max_track_abs_eta) if max_track_abs_eta is not None else None
+        )
+        self.max_track_vertex_radius = (
+            float(max_track_vertex_radius) if max_track_vertex_radius is not None else None
+        )
+        self.max_track_vertex_abs_z = (
+            float(max_track_vertex_abs_z) if max_track_vertex_abs_z is not None else None
+        )
+        self.min_track_truth_hits = (
+            max(0, int(min_track_truth_hits)) if min_track_truth_hits is not None else None
+        )
+        self.max_track_truth_hits = (
+            max(0, int(max_track_truth_hits)) if max_track_truth_hits is not None else None
+        )
 
         self.layer_surfaces = self._load_layer_geometry()
 
@@ -148,7 +178,6 @@ class StraightLineTrackingEnv:
         self.current_target_layer_raw: Optional[int] = None
         self.current_target_unique_layer: Optional[int] = None
         self.current_remaining_hits: int = 0
-        self.candidate_distance_max = 100.0  # millimetres (~10 cm) tolerance for candidate gathering
 
         self.distance_history: list[float] = []
         self.distance_sum: float = 0.0
@@ -171,24 +200,31 @@ class StraightLineTrackingEnv:
         self.seed_pt_estimate: float = 0.0
         self.seed_p_estimate: float = 0.0
         self.seed_direction_vector: np.ndarray = np.zeros(3, dtype=np.float64)
+        self.current_truth_hit_position: Optional[np.ndarray] = None
         self.state_feature_metadata: Dict[str, object] = {
             "mode": self.state_feature_mode,
             "set": self.state_feature_set,
             "features": list(self.state_feature_names),
+            "normalized": self.normalize_state_features,
+            "distance_to_truth_reward_weight": self.distance_to_truth_reward_weight,
         }
-        self._last_candidate_stats: Dict[str, object] = {}
         self._last_candidate_stats: Dict[str, object] = {}
 
         self.observation_space = Box(
             low=-np.inf, high=np.inf, shape=(self.state_feature_dim,), dtype=np.float32
         )
-        self.action_space = Discrete(self.MAX_CANDIDATES)
+        self.action_space = Discrete(self.max_candidates)
 
         self.load_next_file()
 
     # ------------------------------------------------------------------
     # Geometry helpers
     # ------------------------------------------------------------------
+
+    def _scale_feature(self, value: float, scale: float) -> float:
+        if not self.normalize_state_features or scale == 0:
+            return value
+        return value / scale
 
     @staticmethod
     def _layer_info_path() -> Path:
@@ -262,25 +298,77 @@ class StraightLineTrackingEnv:
         if nhits_max is not None:
             filtered = filtered[filtered["nhits"] <= nhits_max]
 
-        layers_per_particle = filtered.groupby("particle_id")[
-            "unique_layer_id"
-        ].nunique()
+        if filtered.empty:
+            return filtered
+
+        layers_per_particle = filtered.groupby("particle_id")["unique_layer_id"].nunique()
         required_layers = self.SEED_LENGTH + 1
-        keep = layers_per_particle[layers_per_particle >= required_layers].index
+        selection = layers_per_particle >= required_layers
+
+        truth_layers_after_seed = layers_per_particle - self.SEED_LENGTH
+        if self.min_track_truth_hits is not None:
+            selection &= truth_layers_after_seed >= self.min_track_truth_hits
+        if self.max_track_truth_hits is not None:
+            selection &= truth_layers_after_seed <= self.max_track_truth_hits
+
+        particle_props = filtered.groupby("particle_id").first()
+
+        if self.max_track_abs_eta is not None:
+            eta_series = None
+            if "eta" in particle_props.columns:
+                eta_series = particle_props["eta"]
+            else:
+                if "theta" in particle_props.columns:
+                    theta_vals = particle_props["theta"]
+                    eta_vals = np.where(
+                        (theta_vals > 0) & (theta_vals < np.pi),
+                        -np.log(np.tan(theta_vals / 2.0)),
+                        np.nan,
+                    )
+                    eta_series = pd.Series(eta_vals, index=theta_vals.index)
+                elif {"px", "py", "pz"}.issubset(particle_props.columns):
+                    px_vals = particle_props["px"]
+                    py_vals = particle_props["py"]
+                    pz_vals = particle_props["pz"]
+                    pt_vals = np.hypot(px_vals, py_vals)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        eta_vals = np.arcsinh(np.divide(pz_vals, pt_vals, where=pt_vals != 0))
+                    eta_series = pd.Series(eta_vals, index=px_vals.index)
+            if eta_series is not None:
+                eta_valid = eta_series.notna() & np.isfinite(eta_series)
+                selection &= eta_valid & (eta_series.abs() <= self.max_track_abs_eta)
+
+        if self.max_track_vertex_radius is not None:
+            if {"vx", "vy"}.issubset(particle_props.columns):
+                radius_vals = np.hypot(particle_props["vx"], particle_props["vy"])
+                radius_series = pd.Series(radius_vals, index=particle_props.index)
+                radius_valid = radius_series.notna() & np.isfinite(radius_series)
+                selection &= radius_valid & (radius_series <= self.max_track_vertex_radius)
+
+        if self.max_track_vertex_abs_z is not None:
+            if "vz" in particle_props.columns:
+                vz_series = particle_props["vz"]
+                vz_valid = vz_series.notna() & np.isfinite(vz_series)
+                selection &= vz_valid & (vz_series.abs() <= self.max_track_vertex_abs_z)
+
+        keep = selection[selection].index
 
         if len(keep) == 0:
             logger.warning(
-                "apply_particle_filters() removed all particles: none had >= %d layers after filtering.",
+                "apply_particle_filters() removed all particles after applying selection criteria "
+                "(required layers: %d, min truth hits: %s, max truth hits: %s, max |eta|: %s).",
                 required_layers,
+                self.min_track_truth_hits,
+                self.max_track_truth_hits,
+                self.max_track_abs_eta,
             )
             return filtered.iloc[0:0]
 
         dropped = set(filtered["particle_id"].unique()) - set(keep)
         if dropped:
             logger.info(
-                "apply_particle_filters() dropped %d particles with insufficient layers (required %d).",
+                "apply_particle_filters() dropped %d particles due to selection criteria.",
                 len(dropped),
-                required_layers,
             )
 
         return filtered[filtered["particle_id"].isin(keep)]
@@ -392,6 +480,7 @@ class StraightLineTrackingEnv:
             self.current_target_layer_raw = None
             self.current_target_unique_layer = None
             self.current_remaining_hits = 0
+            self.current_truth_hit_position = None
 
             self.total_selections = 0
             self.correct_selections = 0
@@ -551,6 +640,8 @@ class StraightLineTrackingEnv:
         predicted_point: np.ndarray,
         layer_hits: pd.DataFrame,
         truth_hit_ids: Set[int],
+        line_origin: Optional[np.ndarray] = None,
+        line_direction: Optional[np.ndarray] = None,
     ) -> Tuple[pd.DataFrame, np.ndarray]:
         columns = ["hit_id", "x", "y", "z", "r", "distance"]
         truth_in_layer_hits = False
@@ -573,7 +664,7 @@ class StraightLineTrackingEnv:
                 "truth_after_distance_filter": False,
                 "truth_in_candidates_after_cap": False,
             }
-            return pd.DataFrame(columns=columns), np.zeros(self.MAX_CANDIDATES, dtype=bool)
+            return pd.DataFrame(columns=columns), np.zeros(self.max_candidates, dtype=bool)
 
         # Ensure core columns are present even if upstream transformations dropped them
         for col in ["hit_id", "x", "y", "z", "r"]:
@@ -602,7 +693,7 @@ class StraightLineTrackingEnv:
                 "truth_after_distance_filter": False,
                 "truth_in_candidates_after_cap": False,
             }
-            return pd.DataFrame(columns=columns), np.zeros(self.MAX_CANDIDATES, dtype=bool)
+            return pd.DataFrame(columns=columns), np.zeros(self.max_candidates, dtype=bool)
 
         layer_hits = layer_hits.copy()
         initial_count = len(layer_hits)
@@ -622,17 +713,31 @@ class StraightLineTrackingEnv:
                 "truth_after_distance_filter": False,
                 "truth_in_candidates_after_cap": False,
             }
-            return pd.DataFrame(columns=columns), np.zeros(self.MAX_CANDIDATES, dtype=bool)
+            return pd.DataFrame(columns=columns), np.zeros(self.max_candidates, dtype=bool)
         if truth_hit_ids:
             layer_hit_ids_after_used = set(layer_hits["hit_id"].astype(int))
             truth_after_used_filter = bool(truth_hit_ids & layer_hit_ids_after_used)
         coords = layer_hits[["x", "y", "z"]].to_numpy()
-        distances = np.linalg.norm(coords - predicted_point[None, :], axis=1)
-        layer_hits["distance"] = distances
+        point_distances = np.linalg.norm(coords - predicted_point[None, :], axis=1)
+        layer_hits["point_distance"] = point_distances
+
+        line_distances = None
+        if line_origin is not None and line_direction is not None:
+            vectors = coords - line_origin[None, :]
+            projections = np.dot(vectors, line_direction)
+            residuals = vectors - np.outer(projections, line_direction)
+            line_distances = np.linalg.norm(residuals, axis=1)
+
+        if line_distances is not None:
+            layer_hits["distance"] = line_distances
+        else:
+            layer_hits["distance"] = point_distances
+        core_candidates = (
+            layer_hits.sort_values("distance").head(min(3, len(layer_hits))).copy()
+        )
         eta = abs(float(layer_hits["eta"].median())) if "eta" in layer_hits.columns else 0.0
-        #eta_scale = min(1.0 + 0.3 * eta, 3.0)
-        #distance_threshold = self.candidate_distance_max * eta_scale
-        distance_threshold = 3000
+        eta_scale = min(1.0 + 0.3 * eta, 3.0)
+        distance_threshold = self.candidate_distance_max * eta_scale
         pre_filter_count = len(layer_hits)
 
         layer_hits = layer_hits[layer_hits["distance"] <= distance_threshold]
@@ -656,11 +761,16 @@ class StraightLineTrackingEnv:
                 "truth_after_distance_filter": truth_after_distance_filter,
                 "truth_in_candidates_after_cap": False,
             }
-            return pd.DataFrame(columns=columns), np.zeros(self.MAX_CANDIDATES, dtype=bool)
+            return pd.DataFrame(columns=columns), np.zeros(self.max_candidates, dtype=bool)
 
-        layer_hits = layer_hits.sort_values("distance")
-        candidates = layer_hits.head(self.MAX_CANDIDATES).reset_index(drop=True)
-        mask = np.zeros(self.MAX_CANDIDATES, dtype=bool)
+        primary_candidates = layer_hits.sort_values("distance", kind="stable")
+        candidates = (
+            pd.concat([core_candidates, primary_candidates])
+            .drop_duplicates(subset="hit_id", keep="first")
+            .head(self.max_candidates)
+            .reset_index(drop=True)
+        )
+        mask = np.zeros(self.max_candidates, dtype=bool)
         mask[: len(candidates)] = True
         candidate_distances = candidates["distance"].to_numpy(dtype=float)
         if candidate_distances.size > 0:
@@ -748,31 +858,31 @@ class StraightLineTrackingEnv:
 
         feature_values = {name: 0.0 for name in STATE_FEATURE_NAMES_FULL}
 
-        feature_values["last_hit_z_norm"] = z / coord_scale
-        feature_values["last_hit_x_norm"] = x / coord_scale
-        feature_values["last_hit_y_norm"] = y / coord_scale
+        feature_values["last_hit_z_norm"] = self._scale_feature(z, coord_scale)
+        feature_values["last_hit_x_norm"] = self._scale_feature(x, coord_scale)
+        feature_values["last_hit_y_norm"] = self._scale_feature(y, coord_scale)
 
         if len(self.accepted_hits) >= 2:
             prev = self.accepted_hits.iloc[-2]
             prev_z = float(prev["z"])
             prev_x = float(prev["x"])
             prev_y = float(prev["y"])
-            feature_values["delta_z_norm"] = (z - prev_z) / delta_scale
-            feature_values["delta_x_norm"] = (x - prev_x) / delta_scale
-            feature_values["delta_y_norm"] = (y - prev_y) / delta_scale
+            feature_values["delta_z_norm"] = self._scale_feature((z - prev_z), delta_scale)
+            feature_values["delta_x_norm"] = self._scale_feature((x - prev_x), delta_scale)
+            feature_values["delta_y_norm"] = self._scale_feature((y - prev_y), delta_scale)
 
         if self.current_predicted_point is not None:
             pred_x, pred_y, pred_z = self.current_predicted_point.tolist()
-            feature_values["predicted_delta_z_norm"] = (pred_z - z) / delta_scale
-            feature_values["predicted_delta_x_norm"] = (pred_x - x) / delta_scale
-            feature_values["predicted_delta_y_norm"] = (pred_y - y) / delta_scale
+            feature_values["predicted_delta_z_norm"] = self._scale_feature((pred_z - z), delta_scale)
+            feature_values["predicted_delta_x_norm"] = self._scale_feature((pred_x - x), delta_scale)
+            feature_values["predicted_delta_y_norm"] = self._scale_feature((pred_y - y), delta_scale)
 
         unique_layer = float(self.current_target_unique_layer or 0)
         remaining_ratio = 0.0
         if self.truth_hit_total > 0:
             remaining_ratio = self.current_remaining_hits / float(self.truth_hit_total)
 
-        feature_values["target_layer_norm"] = unique_layer / layer_scale
+        feature_values["target_layer_norm"] = self._scale_feature(unique_layer, layer_scale)
         feature_values["remaining_ratio"] = remaining_ratio
 
         points = self.accepted_hits[["x", "y", "z"]].to_numpy()
@@ -787,17 +897,17 @@ class StraightLineTrackingEnv:
         intercept_x = float(line_origin[0] - slope_xz * line_origin[2])
         intercept_y = float(line_origin[1] - slope_yz * line_origin[2])
 
-        feature_values["slope_xz_norm"] = slope_xz / slope_scale
-        feature_values["slope_yz_norm"] = slope_yz / slope_scale
-        feature_values["intercept_x_norm"] = intercept_x / coord_scale
-        feature_values["intercept_y_norm"] = intercept_y / coord_scale
+        feature_values["slope_xz_norm"] = self._scale_feature(slope_xz, slope_scale)
+        feature_values["slope_yz_norm"] = self._scale_feature(slope_yz, slope_scale)
+        feature_values["intercept_x_norm"] = self._scale_feature(intercept_x, coord_scale)
+        feature_values["intercept_y_norm"] = self._scale_feature(intercept_y, coord_scale)
 
-        feature_values["seed_pt_norm"] = self.seed_pt_estimate / momentum_scale
-        feature_values["seed_p_norm"] = self.seed_p_estimate / momentum_scale
+        feature_values["seed_pt_norm"] = self._scale_feature(self.seed_pt_estimate, momentum_scale)
+        feature_values["seed_p_norm"] = self._scale_feature(self.seed_p_estimate, momentum_scale)
 
         features = [feature_values[name] for name in self.state_feature_names]
         obs = np.array(features, dtype=np.float32)
-        return np.clip(obs, -10.0, 10.0)
+        return obs
 
     # ------------------------------------------------------------------
     # Public API
@@ -829,6 +939,11 @@ class StraightLineTrackingEnv:
         self.current_target_volume = target_volume
         self.current_target_layer_raw = target_layer_id
         self.current_target_unique_layer = target_layer
+        self.current_truth_hit_position = (
+            target_row[["x", "y", "z"]].astype(float).to_numpy()
+            if {"x", "y", "z"}.issubset(target_row.index)
+            else None
+        )
 
         points = self.accepted_hits[["x", "y", "z"]].to_numpy()
         line_origin, line_direction = self._fit_line(points)
@@ -856,6 +971,7 @@ class StraightLineTrackingEnv:
         )
 
         candidates, mask = self._prepare_candidates(
+#            predicted_point, layer_hits_full, truth_hit_ids, line_origin, line_direction
             predicted_point, layer_hits_full, truth_hit_ids
         )
 
@@ -940,7 +1056,7 @@ class StraightLineTrackingEnv:
         if self.use_distance_reward and not candidates.empty:
             self.distance_history.extend(candidates["distance"].tolist())
 
-        hit_features = np.zeros((self.MAX_CANDIDATES, 4), dtype=np.float32)
+        hit_features = np.zeros((self.max_candidates, 4), dtype=np.float32)
         pred_x, pred_y, pred_z = predicted_point.tolist()
         pred_r = np.hypot(pred_x, pred_y)
         for idx in range(len(candidates)):
@@ -982,6 +1098,8 @@ class StraightLineTrackingEnv:
             logger.warning("step() called before get_current_state(); resetting.")
             state, info = self.reset()
             return state, 0.0, False, False, info
+
+        step_info: Dict[str, object] = {}
 
         if not self.current_candidates.empty:
             clamped_action = int(np.clip(action, 0, len(self.current_candidates) - 1))
@@ -1025,6 +1143,19 @@ class StraightLineTrackingEnv:
             if selected_layer > self.episode_seed_layer_max:
                 self.episode_layers_with_correct_hit.add(selected_layer)
 
+        distance_to_truth = None
+        if self.distance_to_truth_reward_weight > 0:
+            if self.current_truth_hit_position is not None:
+                if selected is not None and {"x", "y", "z"}.issubset(selected.index):
+                    selected_position = selected[["x", "y", "z"]].astype(float).to_numpy()
+                    distance_to_truth = float(
+                        np.linalg.norm(selected_position - self.current_truth_hit_position)
+                    )
+                else:
+                    distance_to_truth = float(self.candidate_distance_max)
+                reward -= self.distance_to_truth_reward_weight * distance_to_truth
+            step_info["distance_to_truth"] = distance_to_truth
+
         next_state, info = self.get_current_state()
         done = False
         self.current_target_index += 1
@@ -1033,6 +1164,7 @@ class StraightLineTrackingEnv:
         if self.current_target_index >= len(self.truth_hits) or self.current_candidates.empty:
             done = True
 
+        bonus_awarded = False
         if done:
             reason = (
                 "finished_track"
@@ -1040,6 +1172,17 @@ class StraightLineTrackingEnv:
                 else "no_candidates"
             )
             expected_hits = max(self.truth_hit_total - self.SEED_LENGTH, 0)
+
+            if (
+                reason == "finished_track"
+                and self.perfect_track_bonus > 0.0
+                and expected_hits > 0
+                and self.correct_selections >= expected_hits
+                and self.total_selections == self.correct_selections
+            ):
+                reward += self.perfect_track_bonus
+                bonus_awarded = True
+
             episode_stats = {
                 "reason": reason,
                 "total_selections": self.total_selections,
@@ -1049,6 +1192,8 @@ class StraightLineTrackingEnv:
                 "layer_correct": float(len(self.episode_layers_with_correct_hit)),
                 "layer_failures": dict(self.episode_layer_failures),
                 "layer_failure_details": list(self.episode_layer_failure_details),
+                "perfect_track_bonus_awarded": bonus_awarded,
+                "distance_to_truth_last": distance_to_truth,
             }
             context = getattr(self, "context_tag", "unknown")
             logger.info(
@@ -1060,10 +1205,18 @@ class StraightLineTrackingEnv:
                 expected_hits,
             )
             next_state, info = self.reset()
+            if isinstance(info, dict):
+                info = dict(info)
+                info.setdefault("episode_stats", episode_stats)
+            else:
+                info = {"episode_stats": episode_stats}
+            info.update(step_info)
             self.last_episode_stats = episode_stats
         else:
             next_state, info = self.get_current_state()
 
+        if isinstance(info, dict):
+            info.update(step_info)
         self.current_info = info
         truncated = False
         return next_state, reward, done, truncated, info

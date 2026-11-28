@@ -207,3 +207,87 @@ class PointerNetwork(nn.Module):
         
         return scores
 
+
+class SimplePointerNetwork(nn.Module):
+    """
+    Simpler alternative to the PointerNetwork that scores hits by concatenating
+    state and hit features followed by an MLP scorer (no attention mechanism).
+    """
+
+    def __init__(self, state_dim: int = 4, hit_dim: int = 4, hidden_dim: int = 256) -> None:
+        super().__init__()
+        self.state_dim = state_dim
+        self.hit_dim = hit_dim
+        self.hidden_dim = hidden_dim
+
+        self.scorer = nn.Sequential(
+            nn.Linear(state_dim + hit_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+        self._initialize_weights()
+
+    def _initialize_weights(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                torch.nn.init.xavier_uniform_(module.weight, gain=0.1)
+                if module.bias is not None:
+                    torch.nn.init.constant_(module.bias, 0.0)
+
+    def forward(self, state: torch.Tensor, hit_features: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        if state.dim() == 1:
+            state = state.unsqueeze(0)
+            hit_features = hit_features.unsqueeze(0)
+            squeeze_output = True
+        else:
+            squeeze_output = False
+
+        batch_size = state.shape[0]
+        num_hits = hit_features.shape[1]
+        max_expected_hits = 20
+        if num_hits > max_expected_hits:
+            hit_features = hit_features[:, :max_expected_hits]
+            num_hits = max_expected_hits
+            if mask is not None:
+                if mask.dim() == 2:
+                    mask = mask[:, :max_expected_hits]
+                else:
+                    mask = mask[:max_expected_hits]
+
+        if state.shape[-1] != self.state_dim:
+            raise RuntimeError(f"[SimplePointerNetwork] state dim mismatch: expected {self.state_dim}, got {state.shape[-1]}")
+
+        if hit_features.shape[-1] != self.hit_dim:
+            raise RuntimeError(
+                f"[SimplePointerNetwork] hit dim mismatch: expected {self.hit_dim}, got {hit_features.shape[-1]}"
+            )
+
+        state_expanded = state.unsqueeze(1).expand(-1, num_hits, -1)
+        features = torch.cat([state_expanded, hit_features], dim=-1)
+        flat_features = features.reshape(batch_size * num_hits, self.state_dim + self.hit_dim)
+
+        scores = self.scorer(flat_features).view(batch_size, num_hits)
+
+        scores = torch.where(torch.isnan(scores), torch.zeros_like(scores), scores)
+        scores = torch.clamp(scores, min=-10.0, max=50.0)
+
+        if mask is not None:
+            if mask.dim() == 1:
+                mask = mask.unsqueeze(0)
+            mask = mask.to(torch.bool)
+            if mask.shape[1] != num_hits:
+                if mask.shape[1] < num_hits:
+                    padding = torch.zeros((mask.shape[0], num_hits - mask.shape[1]), dtype=mask.dtype, device=mask.device)
+                    mask = torch.cat([mask, padding], dim=1)
+                else:
+                    mask = mask[:, :num_hits]
+            scores = scores.masked_fill(~mask, -100.0)
+
+        if squeeze_output:
+            scores = scores.squeeze(0)
+
+        return scores
+

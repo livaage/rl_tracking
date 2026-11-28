@@ -1,0 +1,68 @@
+data:
+  base_dir: /scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/codalab-data
+  data_dir: /scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/codalab-data/part_1
+  batch_size: 64
+  include_all_parts: true
+  num_workers: 3
+  parts_glob: part_*
+  random_seed: 42
+  event_processor:
+    n_neighbors: 10
+  test_split: 0.1
+  val_split: 0.05
+  filters:
+    pt_min: 2.0
+    abs_eta_max: 1.5
+    barrel_only: true
+    nhits_min: 4
+
+environment:
+  class_path: rl_tracking.environment.straight_line_batch_env.StraightLineBatchEnv
+  seed_length: 3
+  distance_threshold: 25.0
+  max_candidates: 30
+  track_filters:
+    nhits_min: 4
+  barrel_volumes: [8, 13, 17]
+  pt_threshold: 2.0
+  abs_eta_max: 1.5
+  max_tracks: 200
+
+model:
+  batch_size: 64
+  episode_length: 200
+  pointer_network_type: attention
+  lr: 0.0005
+  gamma: 0.99
+  replay_size: 50000
+  sync_rate: 10
+  warm_start_size: 2000
+  warm_start_steps: 2000
+  eps_start: 1.0
+  eps_end: 0.01
+  eps_last_frame: 5000
+
+trainer:
+  accelerator: gpu
+  devices: 1
+  max_epochs: 10000
+  gradient_clip_val: 10.0
+  log_every_n_steps: 10
+  callbacks:
+    checkpoint:
+      filename: best-{epoch:04d}-{val_hit_accuracy:.4f}
+      monitor: val_hit_accuracy
+      mode: max
+      save_top_k: 1
+      save_last: true
+    early_stopping:
+      monitor: val_hit_accuracy
+      mode: max
+      patience: 200
+      min_delta: 0.001
+
+wandb:
+  project: RLTracking
+  name: multiagent_barrel_pt2
+  log_model: true
+

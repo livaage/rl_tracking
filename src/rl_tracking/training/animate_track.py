@@ -40,6 +40,7 @@ class TrackAnimator:
         config = load_config(config_path)
         data_config = config.get('data', {})
         environment_config = config.get('environment', {})
+        model_config = config.get('model', {})
         
         # Extract configurations
         data_config_override = dict(data_config) if data_config else {}
@@ -67,6 +68,17 @@ class TrackAnimator:
         hit_filters = environment_config.get('hit_filters', {})
         use_distance_reward = environment_config.get('use_distance_reward', False)
         use_truth_path_plan = environment_config.get('use_truth_path_plan', False)
+        max_candidates = environment_config.get('max_candidates', 20)
+        candidate_distance_max = environment_config.get('candidate_distance_max', 100.0)
+        max_track_abs_eta = environment_config.get('max_track_abs_eta', None)
+        max_track_vertex_radius = environment_config.get('max_track_vertex_radius', None)
+        max_track_vertex_abs_z = environment_config.get('max_track_vertex_abs_z', None)
+        min_track_truth_hits = environment_config.get('min_track_truth_hits', None)
+        max_track_truth_hits = environment_config.get('max_track_truth_hits', None)
+        pointer_network_type = model_config.get('pointer_network_type', 'attention')
+        perfect_track_bonus = environment_config.get('perfect_track_bonus', 0.0)
+        normalize_state_features = environment_config.get('normalize_state_features', True)
+        distance_to_truth_reward_weight = environment_config.get('distance_to_truth_reward_weight', 0.0)
         
         # Initialize data module
         ep = EventProcessor(self.data_root, n_neighbors)
@@ -92,6 +104,17 @@ class TrackAnimator:
             hit_filters=hit_filters,
             use_distance_reward=use_distance_reward,
             use_truth_path_plan=use_truth_path_plan,
+            max_candidates=max_candidates,
+            candidate_distance_max=candidate_distance_max,
+            max_track_abs_eta=max_track_abs_eta,
+            max_track_vertex_radius=max_track_vertex_radius,
+            max_track_vertex_abs_z=max_track_vertex_abs_z,
+            min_track_truth_hits=min_track_truth_hits,
+            max_track_truth_hits=max_track_truth_hits,
+            pointer_network_type=pointer_network_type,
+            perfect_track_bonus=perfect_track_bonus,
+            normalize_state_features=normalize_state_features,
+            distance_to_truth_reward_weight=distance_to_truth_reward_weight,
         )
         self.model.eval()
         self.highlight_hit_ids = {
@@ -140,6 +163,16 @@ class TrackAnimator:
             hit_filters=hit_filters,
             use_distance_reward=use_distance_reward,
             use_truth_path_plan=use_truth_path_plan,
+            max_candidates=max_candidates,
+            candidate_distance_max=candidate_distance_max,
+            max_track_abs_eta=max_track_abs_eta,
+            max_track_vertex_radius=max_track_vertex_radius,
+            max_track_vertex_abs_z=max_track_vertex_abs_z,
+            min_track_truth_hits=min_track_truth_hits,
+            max_track_truth_hits=max_track_truth_hits,
+            perfect_track_bonus=perfect_track_bonus,
+            normalize_state_features=normalize_state_features,
+            distance_to_truth_reward_weight=distance_to_truth_reward_weight,
         )
         
         # Create agent (for evaluation, we don't need a replay buffer)

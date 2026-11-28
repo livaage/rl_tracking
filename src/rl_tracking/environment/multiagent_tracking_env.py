@@ -115,21 +115,37 @@ class MultiAgentTrackingEnv:
         hits = self.all_hits
         
         # Apply particle-level filters
-        if self.particle_filters.get('pt', None) is not None:
-            hits = hits[hits['pt'] > self.particle_filters['pt']]
-            
-        if self.particle_filters.get('nhits_min', None) is not None:
-            hits = hits[hits['nhits'] >= self.particle_filters['nhits_min']]
-            
-        if self.particle_filters.get('nhits_max', None) is not None:
-            hits = hits[hits['nhits'] <= self.particle_filters['nhits_max']]
-        
-        # Filter particles to only those with at least 3 unique layers (required for seeding)
-        if 'unique_layer_id' in hits.columns:
-            particle_unique_layers = hits.groupby('particle_id')['unique_layer_id'].nunique()
-            particles_with_3plus_layers = particle_unique_layers[particle_unique_layers >= 3].index
-            hits = hits[hits['particle_id'].isin(particles_with_3plus_layers)]
-        
+        pt_threshold = self.particle_filters.get('pt', None)
+        nhits_min = self.particle_filters.get('nhits_min', None)
+        nhits_max = self.particle_filters.get('nhits_max', None)
+        abs_eta_max = self.particle_filters.get('abs_eta', None)
+        if pt_threshold is not None:
+            hits = hits[hits['pt'] > pt_threshold]
+
+        # apply particle-level filters (per-particle based on aggregated stats)
+        barrel_volumes = np.array(
+            list(self.particle_filters.get('barrel_volumes', {8, 13, 17}))
+        )
+        per_particle = hits.groupby('particle_id').agg(
+            pt_max=('pt', 'max'),
+            nhits=('hit_id', 'count'),
+            abs_eta_max=('eta', lambda x: np.max(np.abs(x)) if len(x) else 0),
+            in_barrel=('volume_id', lambda v: np.any(np.isin(v, barrel_volumes)))
+        ).reset_index()
+
+        if pt_threshold is not None:
+            per_particle = per_particle[per_particle['pt_max'] > pt_threshold]
+        if nhits_min is not None:
+            per_particle = per_particle[per_particle['nhits'] >= nhits_min]
+        if nhits_max is not None:
+            per_particle = per_particle[per_particle['nhits'] <= nhits_max]
+        if abs_eta_max is not None:
+            per_particle = per_particle[per_particle['abs_eta_max'] <= abs_eta_max]
+        if self.particle_filters.get('barrel_only', False):
+            per_particle = per_particle[per_particle['in_barrel']]
+
+        valid_ids = per_particle['particle_id'].unique()
+        hits = hits[hits['particle_id'].isin(valid_ids)]
         # Get unique particles that pass the selection
         selected_particles = hits['particle_id'].unique()
         
@@ -274,6 +290,15 @@ class MultiAgentTrackingEnv:
                 )
 
             hits = pd.DataFrame(np_data, columns=COLS)
+            # Ensure derived columns exist for filtering/propagation
+            if 'r' not in hits.columns or hits['r'].isna().all():
+                hits['r'] = np.hypot(hits['x'], hits['y'])
+            if 'pt' not in hits.columns or hits['pt'].isna().all():
+                hits['pt'] = np.hypot(hits['px'], hits['py'])
+            if 'eta' not in hits.columns or hits['eta'].isna().all():
+                pt = np.hypot(hits['px'], hits['py'])
+                denom = np.clip(pt, 1e-6, None)
+                hits['eta'] = np.arcsinh(hits['pz'] / denom)
             
             logger.info(f"Loaded event with {len(hits)} raw hits")
             self.all_hits = hits

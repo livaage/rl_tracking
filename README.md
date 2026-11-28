@@ -119,6 +119,10 @@ Core settings live in `src/rl_tracking/config/train_config.yaml`:
 
 These options make it easy to add new TrackML partitions—just drop a new `part_*` directory under the base path and restart training.
 
+## Model and methods (for papers)
+
+A detailed description of the RL model—MDP (state, action, reward), straight-line propagation and candidate generation, pointer network (query/key scoring), and DQN (Bellman target, Huber loss, replay, ε-greedy)—with the relevant maths is in **[docs/RL_TRACKING_MODEL.md](docs/RL_TRACKING_MODEL.md)**. Use it for method sections and reproducibility.
+
 ## Features
 
 - **DQN Agent**: Deep Q-Network implementation for discrete action selection

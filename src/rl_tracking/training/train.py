@@ -75,6 +75,15 @@ def main(config_path: str | Path):
     hit_feature_mode = environment_config.get('hit_feature_mode', 'absolute')
     state_feature_mode = environment_config.get('state_feature_mode', 'full')
     state_feature_set = environment_config.get('state_feature_set', 'unspecified')
+    normalize_state_features = environment_config.get('normalize_state_features', True)
+    distance_to_truth_reward_weight = environment_config.get('distance_to_truth_reward_weight', 0.0)
+    max_candidates = environment_config.get('max_candidates', 20)
+    candidate_distance_max = environment_config.get('candidate_distance_max', 100.0)
+    max_track_abs_eta = environment_config.get('max_track_abs_eta', None)
+    max_track_vertex_radius = environment_config.get('max_track_vertex_radius', None)
+    max_track_vertex_abs_z = environment_config.get('max_track_vertex_abs_z', None)
+    min_track_truth_hits = environment_config.get('min_track_truth_hits', None)
+    max_track_truth_hits = environment_config.get('max_track_truth_hits', None)
     
     # Initialize model with configuration
     model = DQNLightning(
@@ -90,13 +99,24 @@ def main(config_path: str | Path):
         eps_end=model_config.get('eps_end', 0.01),
         episode_length=model_config.get('episode_length', 200),
         warm_start_steps=model_config.get('warm_start_steps', 1000),
+        perfect_track_bonus=environment_config.get('perfect_track_bonus', 0.0),
+        pointer_network_type=model_config.get('pointer_network_type', 'attention'),
         particle_filters=particle_filters,
         hit_filters=hit_filters,
         use_distance_reward=use_distance_reward,
         use_truth_path_plan=use_truth_path_plan,
         hit_feature_mode=hit_feature_mode,
         state_feature_mode=state_feature_mode,
+        normalize_state_features=normalize_state_features,
+        distance_to_truth_reward_weight=distance_to_truth_reward_weight,
         state_feature_set=state_feature_set,
+        max_candidates=max_candidates,
+        candidate_distance_max=candidate_distance_max,
+        max_track_abs_eta=max_track_abs_eta,
+        max_track_vertex_radius=max_track_vertex_radius,
+        max_track_vertex_abs_z=max_track_vertex_abs_z,
+        min_track_truth_hits=min_track_truth_hits,
+        max_track_truth_hits=max_track_truth_hits,
     )
     
     # Extract wandb configuration (needed for checkpoint directory name)
@@ -135,6 +155,15 @@ def main(config_path: str | Path):
     print(f"  Hit feature mode: {hit_feature_mode}")
     print(f"  State feature mode: {state_feature_mode}")
     print(f"  State feature set: {state_feature_set}")
+    print(f"  Normalize state features: {normalize_state_features}")
+    print(f"  Distance-to-truth reward weight: {distance_to_truth_reward_weight}")
+    print(f"  Max candidates: {max_candidates}")
+    print(f"  Candidate distance max: {candidate_distance_max}")
+    print(f"  Max |eta|: {max_track_abs_eta}")
+    print(f"  Max vertex radius: {max_track_vertex_radius}")
+    print(f"  Max |vertex z|: {max_track_vertex_abs_z}")
+    print(f"  Min truth hits after seed: {min_track_truth_hits}")
+    print(f"  Max truth hits after seed: {max_track_truth_hits}")
     print(f"  Learning rate: {model_config.get('lr', 0.01)}")
     print(f"  Batch size: {model_config.get('batch_size', 32)}")
     print(f"{'='*60}\n")

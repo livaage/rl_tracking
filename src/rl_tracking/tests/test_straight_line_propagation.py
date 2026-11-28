@@ -185,6 +185,8 @@ def _prepare_candidates(
     predicted_point: np.ndarray,
     layer_hits: pd.DataFrame,
     used_hit_ids: set[int],
+    candidate_distance_max: float = 100.0,
+    max_candidates: int = 20,
 ) -> pd.DataFrame:
     if layer_hits.empty:
         return pd.DataFrame(columns=["hit_id", "distance"])
@@ -196,12 +198,12 @@ def _prepare_candidates(
     coords = candidates[["x", "y", "z"]].to_numpy(dtype=np.float64)
     distances = np.linalg.norm(coords - predicted_point[None, :], axis=1)
     candidates["distance"] = distances
-    candidates = candidates[candidates["distance"] <= CANDIDATE_DISTANCE_MAX]
+    candidates = candidates[candidates["distance"] <= candidate_distance_max]
     if candidates.empty:
         return candidates
 
     candidates = candidates.sort_values("distance", kind="stable")
-    return candidates.head(MAX_CANDIDATES).reset_index(drop=True)
+    return candidates.head(max_candidates).reset_index(drop=True)
 
 
 def _apply_particle_filters(hits_df: pd.DataFrame, particle_filters: dict | None) -> pd.DataFrame:
@@ -240,6 +242,8 @@ def test_straight_line_propagation(
     event_dir: Path,
     num_tracks: int = 100,
     particle_filters: Optional[dict] = None,
+    candidate_distance_max: float = 100.0,
+    max_candidates: int = 20,
 ) -> dict:
     log_file = Path("test_straight_line_propagation.log")
     set_log_file(log_file)
@@ -289,13 +293,11 @@ def test_straight_line_propagation(
             target = track.iloc[idx]
             target_layer = int(target["unique_layer_id"])
             target_volume = int(target["volume_id"])
-            target_layer_id = int(target["layer_id"])
             truth_hit_id = int(target["hit_id"])
 
             layer_hits = hits_df[
                 (hits_df["unique_layer_id"] == target_layer)
                 & (hits_df["volume_id"] == target_volume)
-                & (hits_df["layer_id"] == target_layer_id)
             ]
 
             if layer_hits.empty:
@@ -310,7 +312,13 @@ def test_straight_line_propagation(
             points = accepted_hits[["x", "y", "z"]].to_numpy(dtype=np.float64)
             origin, direction = _fit_line(points)
             predicted_point = _intersect_layer(origin, direction, layer_hits)
-            candidates = _prepare_candidates(predicted_point, layer_hits, used_hit_ids)
+            candidates = _prepare_candidates(
+                predicted_point,
+                layer_hits,
+                used_hit_ids,
+                candidate_distance_max=args.candidate_distance_max,
+                max_candidates=args.max_candidates,
+            )
 
             if candidates.empty:
                 track_summary["evaluations"].append(
@@ -414,63 +422,77 @@ def print_statistics(stats: dict) -> None:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Test straight-line propagation accuracy")
-    parser.add_argument(
-        "event_dir",
-        nargs="?",
-        default=None,
-        help="Path to TrackML event directory prefix (e.g., /path/to/event000001000). "
-             "If omitted, a random event will be sampled.",
-    )
-    parser.add_argument("--num-tracks", type=int, default=100, help="Number of tracks to test (default: 100)")
-    parser.add_argument("--pt-min", type=float, default=2.0, help="Minimum pT for particles (default: 2.0)")
-    parser.add_argument("--nhits-min", type=int, default=3, help="Minimum number of hits (default: 3)")
-    parser.add_argument("--nhits-max", type=int, default=20, help="Maximum number of hits (default: 20)")
-    parser.add_argument("--base-dir", type=str, default=str(DEFAULT_BASE_DIR),
-                        help="Root directory containing part_* folders (default: Codalab dataset root)")
-    parser.add_argument("--part", type=str, default=DEFAULT_PART,
-                        help="Dataset part to sample from when event_dir is not provided (default: part_5)")
-    parser.add_argument("--seed", type=int, default=None,
-                        help="Optional random seed for random event selection")
-    parser.add_argument("--output", type=str, default=None,
-                        help="Optional path to save JSON summary")
+parser = argparse.ArgumentParser(description="Test straight-line propagation accuracy")
+parser.add_argument(
+    "event_dir",
+    nargs="?",
+    default=None,
+    help="Path to TrackML event directory prefix (e.g., /path/to/event000001000). "
+         "If omitted, a random event will be sampled.",
+)
+parser.add_argument("--num-tracks", type=int, default=100, help="Number of tracks to test (default: 100)")
+parser.add_argument("--pt-min", type=float, default=2.0, help="Minimum pT for particles (default: 2.0)")
+parser.add_argument("--nhits-min", type=int, default=3, help="Minimum number of hits (default: 3)")
+parser.add_argument("--nhits-max", type=int, default=20, help="Maximum number of hits (default: 20)")
+parser.add_argument(
+    "--candidate-distance-max",
+    type=float,
+    default=100.0,
+    help="Maximum distance (mm) from predicted point when gathering candidates (default: 100 mm).",
+)
+parser.add_argument(
+    "--max-candidates",
+    type=int,
+    default=20,
+    help="Maximum number of candidates to keep after sorting (default: 20).",
+)
+parser.add_argument("--base-dir", type=str, default=str(DEFAULT_BASE_DIR),
+                    help="Root directory containing part_* folders (default: Codalab dataset root)")
+parser.add_argument("--part", type=str, default=DEFAULT_PART,
+                    help="Dataset part to sample from when event_dir is not provided (default: part_5)")
+parser.add_argument("--seed", type=int, default=None,
+                    help="Optional random seed for random event selection")
+parser.add_argument("--output", type=str, default=None,
+                    help="Optional path to save JSON summary")
 
-    args = parser.parse_args()
+args = parser.parse_args()
 
-    if args.event_dir is None:
-        base_dir = Path(args.base_dir)
-        try:
-            event_dir = select_random_event(base_dir, args.part, args.seed)
-            print(f"Selected random event from {args.part}: {event_dir}")
-        except FileNotFoundError as exc:
-            print(f"Error selecting random event: {exc}")
-            raise SystemExit(1)
-    else:
-        event_dir = Path(args.event_dir)
+if args.event_dir is None:
+    base_dir = Path(args.base_dir)
+    try:
+        event_dir = select_random_event(base_dir, args.part, args.seed)
+        print(f"Selected random event from {args.part}: {event_dir}")
+    except FileNotFoundError as exc:
+        print(f"Error selecting random event: {exc}")
+        raise SystemExit(1)
+else:
+    event_dir = Path(args.event_dir)
 
-    particle_filters = {
-        "pt": args.pt_min,
-        "nhits_min": args.nhits_min,
-        "nhits_max": args.nhits_max,
-    }
+particle_filters = {
+    "pt": args.pt_min,
+    "nhits_min": args.nhits_min,
+    "nhits_max": args.nhits_max,
+}
 
-    stats = test_straight_line_propagation(
-        event_dir,
-        num_tracks=args.num_tracks,
-        particle_filters=particle_filters,
-    )
+stats = test_straight_line_propagation(
+    event_dir,
+    num_tracks=args.num_tracks,
+    particle_filters=particle_filters,
+    candidate_distance_max=args.candidate_distance_max,
+    max_candidates=args.max_candidates,
+)
 
-    print_statistics(stats)
+print_statistics(stats)
 
-    if args.output:
-        try:
-            output_path = Path(args.output)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with output_path.open("w", encoding="utf-8") as f:
-                json.dump(stats, f, indent=2, default=lambda o: list(o) if isinstance(o, Counter) else o)
-            print(f"Saved summary to {output_path}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"Failed to save summary: {exc}")
+if args.output:
+    try:
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w", encoding="utf-8") as f:
+            json.dump(stats, f, indent=2, default=lambda o: list(o) if isinstance(o, Counter) else o)
+        print(f"Saved summary to {output_path}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"Failed to save summary: {exc}")
 
 
 

@@ -1,11 +1,11 @@
 data:
   base_dir: /scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/codalab-data
-  batch_size: 128
+  batch_size: 1024
   data_dir: /scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/codalab-data/part_1
   event_processor:
     n_neighbors: 10
   include_all_parts: true
-  num_workers: 3
+  num_workers: 5
   parts_glob: part_*
   random_seed: 42
   test_split: 0.1
@@ -16,15 +16,26 @@ environment:
     nhits_max: 20
     nhits_min: 4
     pt: 2
-  use_distance_reward: false
+  use_distance_reward: true
   use_truth_path_plan: true
-  hit_feature_mode: relative  # absolute or relative
-  state_feature_mode: reduced  # full or reduced
+  hit_feature_mode: absolute  # absolute or relative
+  state_feature_mode: full  # full or reduced
   state_feature_set: slope_intercept_v1
+  normalize_state_features: true
+  distance_to_truth_reward_weight: 0.0
+  max_candidates: 10
+  candidate_distance_max: 300
+  perfect_track_bonus: 5.0
+  track_success_min_fraction: 0.75
+  max_track_abs_eta: 4
+  max_track_vertex_radius: 10  # cm
+  max_track_vertex_abs_z: 150.0  # cm
+  min_track_truth_hits: 6
 model:
   batch_size: 128
   episode_length: 200
-  eps_end: 0.01
+  pointer_network_type: attention  # options: attention, simple
+  eps_end: 0.001
   eps_last_frame: 5000
   eps_start: 1.0
   gamma: 0.99

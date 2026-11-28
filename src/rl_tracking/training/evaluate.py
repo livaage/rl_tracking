@@ -4,6 +4,7 @@ import argparse
 import time
 import torch
 import numpy as np
+import math
 import matplotlib.pyplot as plt
 import mplhep as hep
 import matplotlib.colors as colors
@@ -144,7 +145,7 @@ def plot_zero_correct_track(
     fig.savefig(output_path, dpi=150)
     plt.close(fig)
 
-def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str = None, output_dir: str = None, use_error_bars: bool = False):
+def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str = None, output_dir: str = None, use_error_bars: bool = False, max_tracks: int = None):
     """Evaluate a trained model on the test set track-by-track.
     
     Args:
@@ -155,6 +156,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
         output_dir: Optional directory to store evaluation artifacts (plots, logs).
                     Defaults to <checkpoint_dir>/evaluation/<checkpoint_name>
         use_error_bars: If True, efficiency plots include mean ± std error bars; otherwise just mean curves.
+        max_tracks: If set, stop after evaluating this many tracks (for quick testing). Default 1000.
     """
     checkpoint_path = Path(model_path).expanduser()
     if checkpoint_path.is_dir():
@@ -249,7 +251,18 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     use_truth_path_plan = environment_config.get('use_truth_path_plan', False)
     hit_feature_mode = environment_config.get('hit_feature_mode', 'absolute')
     state_feature_mode = environment_config.get('state_feature_mode', 'full')
+    max_candidates = environment_config.get('max_candidates', 20)
+    candidate_distance_max = environment_config.get('candidate_distance_max', 100.0)
+    track_success_min_fraction = environment_config.get('track_success_min_fraction', 0.75)
+    max_track_abs_eta = environment_config.get('max_track_abs_eta', None)
+    max_track_vertex_radius = environment_config.get('max_track_vertex_radius', None)
+    max_track_vertex_abs_z = environment_config.get('max_track_vertex_abs_z', None)
+    min_track_truth_hits = environment_config.get('min_track_truth_hits', None)
+    max_track_truth_hits = environment_config.get('max_track_truth_hits', None)
     state_feature_set = environment_config.get('state_feature_set', 'unspecified')
+    perfect_track_bonus = environment_config.get('perfect_track_bonus', 0.0)
+    normalize_state_features = environment_config.get('normalize_state_features', True)
+    distance_to_truth_reward_weight = environment_config.get('distance_to_truth_reward_weight', 0.0)
     
     # Ensure particle_filters and hit_filters are dictionaries (not None)
     # Empty dict {} means "no filtering", None means "use defaults"
@@ -274,6 +287,14 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     print(f"Hit feature mode: {hit_feature_mode}")
     print(f"State feature mode: {state_feature_mode}")
     print(f"State feature set: {state_feature_set}")
+    print(f"Perfect track bonus: {perfect_track_bonus}")
+    print(f"Normalize state features: {normalize_state_features}")
+    print(f"Distance-to-truth reward weight: {distance_to_truth_reward_weight}")
+    print(f"Max |eta|: {max_track_abs_eta}")
+    print(f"Max vertex radius: {max_track_vertex_radius}")
+    print(f"Max |vertex z|: {max_track_vertex_abs_z}")
+    print(f"Min truth hits after seed: {min_track_truth_hits}")
+    print(f"Max truth hits after seed: {max_track_truth_hits}")
     print(f"{'='*60}\n")
     
     # Setup for fit first (needed for model initialization which accesses train_dataset)
@@ -288,6 +309,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     # Try to load hyperparameters from checkpoint first (most accurate)
     # If checkpoint has hyperparameters, prefer those over config file
     checkpoint_hparams = None
+    pointer_network_type = model_config.get('pointer_network_type', 'attention')
     try:
         checkpoint = torch.load(model_path, map_location='cpu')
         if 'hyper_parameters' in checkpoint:
@@ -325,6 +347,12 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
             hit_feature_mode = checkpoint_hparams.get('hit_feature_mode', hit_feature_mode)
             state_feature_mode = checkpoint_hparams.get('state_feature_mode', state_feature_mode)
             state_feature_set = checkpoint_hparams.get('state_feature_set', state_feature_set)
+            perfect_track_bonus = checkpoint_hparams.get('perfect_track_bonus', perfect_track_bonus)
+            normalize_state_features = checkpoint_hparams.get('normalize_state_features', normalize_state_features)
+            distance_to_truth_reward_weight = checkpoint_hparams.get(
+                'distance_to_truth_reward_weight', distance_to_truth_reward_weight
+            )
+            pointer_network_type = checkpoint_hparams.get('pointer_network_type', pointer_network_type)
         else:
             print(f"⚠️  No hyperparameters found in checkpoint. Using config file values.")
             print(f"   This may cause mismatches if config differs from training config!\n")
@@ -346,6 +374,10 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
         eps_end=model_config.get('eps_end', 0.01),
         episode_length=model_config.get('episode_length', 200),
         warm_start_steps=model_config.get('warm_start_steps', 1000),
+        perfect_track_bonus=perfect_track_bonus,
+        normalize_state_features=normalize_state_features,
+        distance_to_truth_reward_weight=distance_to_truth_reward_weight,
+        pointer_network_type=pointer_network_type,
         particle_filters=particle_filters,
         hit_filters=hit_filters,
         use_distance_reward=use_distance_reward,
@@ -353,6 +385,13 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
         hit_feature_mode=hit_feature_mode,
         state_feature_mode=state_feature_mode,
         state_feature_set=state_feature_set,
+        max_candidates=max_candidates,
+        candidate_distance_max=candidate_distance_max,
+        max_track_abs_eta=max_track_abs_eta,
+        max_track_vertex_radius=max_track_vertex_radius,
+        max_track_vertex_abs_z=max_track_vertex_abs_z,
+        min_track_truth_hits=min_track_truth_hits,
+        max_track_truth_hits=max_track_truth_hits,
     )
     
     # Print final configuration that will be used for evaluation
@@ -369,6 +408,10 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     print(f"Hit feature mode: {hit_feature_mode}")
     print(f"State feature mode: {state_feature_mode}")
     print(f"State feature set: {state_feature_set}")
+    print(f"Perfect track bonus: {perfect_track_bonus}")
+    print(f"Normalize state features: {normalize_state_features}")
+    print(f"Distance-to-truth reward weight: {distance_to_truth_reward_weight}")
+    print(f"Pointer network type: {pointer_network_type}")
     print(f"{'='*60}\n")
     
     # Verify that pt filter is set correctly
@@ -387,8 +430,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
             print(f"ℹ️  pt filter is exactly 1.0 - tracks with pt > 1.0 will be included")
             print(f"   Tracks with pt <= 1.0 will be excluded")
     
-    # Now setup for test to get test dataset
-    dm.setup(stage="test")
+    # Use test dataset from setup("fit") (no need to call setup("test")).
     
     # Set model to evaluation mode
     model.eval()
@@ -415,6 +457,13 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
         deterministic=True,  # CRITICAL: Use deterministic ordering for evaluation reproducibility
         hit_feature_mode=hit_feature_mode,
         state_feature_mode=state_feature_mode,
+        max_candidates=max_candidates,
+        candidate_distance_max=candidate_distance_max,
+        max_track_abs_eta=max_track_abs_eta,
+        max_track_vertex_radius=max_track_vertex_radius,
+        max_track_vertex_abs_z=max_track_vertex_abs_z,
+        min_track_truth_hits=min_track_truth_hits,
+        max_track_truth_hits=max_track_truth_hits,
     )
     if hasattr(test_env, "rank_selection_counts"):
         test_env.rank_selection_counts.clear()
@@ -458,6 +507,10 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     track_results = []
     total_tracks = 0
     total_time = 0.0
+    filtered_out_eta = 0
+    filtered_out_vertex_radius = 0
+    filtered_out_vertex_z = 0
+    filtered_out_truth_length = 0
     
     # Track efficiency metrics
     total_correct_hits = 0
@@ -465,7 +518,9 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     total_expected_hits = 0
     
     epsilon = 0.0  # Pure exploitation - no exploration
-    max_tracks = 1000  # Limit evaluation to reasonable number
+    max_tracks = max_tracks if max_tracks is not None and max_tracks > 0 else 1000
+    if max_tracks != 1000:
+        print(f"Limiting evaluation to {max_tracks} tracks.")
     num_actions = getattr(getattr(test_env, "action_space", None), "n", 0)
     action_counts = np.zeros(num_actions, dtype=int) if num_actions else None
     invalid_action_count = 0
@@ -561,6 +616,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
             # Get track properties and seed hits
             track_pt = None
             track_eta = None
+            origin_vx = origin_vy = origin_vz = origin_radius = None
             if hasattr(test_env, 'current_track') and test_env.current_track is not None:
                 track_df = test_env.current_track
                 if track_df.empty:
@@ -572,10 +628,64 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
                 if 'pt' in track_df.columns:
                     track_pt = float(track_df['pt'].iloc[0])
 
-                if 'theta' in track_df.columns:
+                if 'eta' in track_df.columns:
+                    eta_val = track_df['eta'].iloc[0]
+                    if eta_val is not None and not pd.isna(eta_val):
+                        track_eta = float(eta_val)
+
+                if track_eta is None and 'theta' in track_df.columns:
                     theta_val = track_df['theta'].iloc[0]
                     if theta_val is not None and 0 < theta_val < np.pi:
                         track_eta = -np.log(np.tan(theta_val / 2.0))
+
+                if (
+                    track_eta is None
+                    and {'px', 'py', 'pz'}.issubset(track_df.columns)
+                ):
+                    px_val = track_df['px'].iloc[0]
+                    py_val = track_df['py'].iloc[0]
+                    pz_val = track_df['pz'].iloc[0]
+                    if px_val is not None and py_val is not None and pz_val is not None:
+                        pt_val = math.hypot(float(px_val), float(py_val))
+                        if pt_val > 0:
+                            track_eta = float(np.arcsinh(float(pz_val) / pt_val))
+
+                if 'vx' in track_df.columns and 'vy' in track_df.columns:
+                    origin_vx = float(track_df['vx'].iloc[0])
+                    origin_vy = float(track_df['vy'].iloc[0])
+                    origin_radius = math.hypot(origin_vx, origin_vy)
+                if 'vz' in track_df.columns:
+                    origin_vz = float(track_df['vz'].iloc[0])
+
+                failed_selection = False
+                if (
+                    max_track_abs_eta is not None
+                    and track_eta is not None
+                    and abs(track_eta) > max_track_abs_eta
+                ):
+                    filtered_out_eta += 1
+                    failed_selection = True
+                if (
+                    not failed_selection
+                    and max_track_vertex_radius is not None
+                    and origin_radius is not None
+                    and origin_radius > max_track_vertex_radius
+                ):
+                    filtered_out_vertex_radius += 1
+                    failed_selection = True
+                if (
+                    not failed_selection
+                    and max_track_vertex_abs_z is not None
+                    and origin_vz is not None
+                    and abs(origin_vz) > max_track_vertex_abs_z
+                ):
+                    filtered_out_vertex_z += 1
+                    failed_selection = True
+
+                if failed_selection:
+                    tracks_skipped += 1
+                    progress_bar.set_postfix(skipped=tracks_skipped)
+                    continue
 
                 # Determine seed hits/layers using environment seed length
                 seed_len = getattr(test_env, 'SEED_LENGTH', 3)
@@ -601,7 +711,11 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
                     if track_pt is None and hasattr(test_env.helix, 'pt'):
                         track_pt = float(test_env.helix.pt)
                     theta_val = getattr(test_env.helix, 'theta', None)
-                    if theta_val is not None and 0 < theta_val < np.pi:
+                    if (
+                        track_eta is None
+                        and theta_val is not None
+                        and 0 < theta_val < np.pi
+                    ):
                         track_eta = -np.log(np.tan(theta_val / 2.0))
 
                 # Identify post-seed truth hits
@@ -611,6 +725,25 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
                 # Expected layers correspond to post-seed truth layers
                 truth_path_layers = [float(layer) for layer in sorted(post_seed_df['unique_layer_id'].unique())]
                 track_expected_hits = len(truth_path_layers)
+
+                length_failed = False
+                if (
+                    min_track_truth_hits is not None
+                    and track_expected_hits < min_track_truth_hits
+                ):
+                    filtered_out_truth_length += 1
+                    length_failed = True
+                if (
+                    not length_failed
+                    and max_track_truth_hits is not None
+                    and track_expected_hits > max_track_truth_hits
+                ):
+                    filtered_out_truth_length += 1
+                    length_failed = True
+                if length_failed:
+                    tracks_skipped += 1
+                    progress_bar.set_postfix(skipped=tracks_skipped)
+                    continue
 
                 # Keep reference layer for comparisons (max seed layer)
                 initial_start_layer = float(max(seed_layer_ids)) if seed_layer_ids else None
@@ -808,6 +941,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
             # Efficiency = layers with correct hit / total layers with truth hits
             # This allows one hit per layer - if there are double hits and we only find one, that's OK
             track_efficiency = len(layers_with_correct_hit) / track_expected_hits if track_expected_hits > 0 else 0.0
+            track_success_flag = 1 if track_efficiency >= track_success_min_fraction else 0
             
             # Purity: fraction of predicted hits that were correct
             track_purity = track_correct_hits / track_predicted_hits if track_predicted_hits > 0 else 0.0
@@ -901,6 +1035,10 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
                 'layer_total_count': track_expected_hits,
                 'layer_failure_counts': failure_counts,
                 'layer_failure_details': failure_details,
+                'track_success': track_success_flag,
+                'track_success_threshold': track_success_min_fraction,
+                'origin_radius': origin_radius if origin_radius is not None else float('nan'),
+                'origin_vz': origin_vz if origin_vz is not None else float('nan'),
             })
             
             total_tracks += 1
@@ -956,6 +1094,37 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
         zero_correct_df.to_csv(zero_correct_csv, index=False)
         print(f"Wrote summary of zero-correct tracks to {zero_correct_csv}")
     
+    if any(
+        value is not None
+        for value in (max_track_abs_eta, max_track_vertex_radius, max_track_vertex_abs_z)
+    ):
+        print("\nTrack-level selection filters applied:")
+        if max_track_abs_eta is not None:
+            print(
+                f"  |eta| < {max_track_abs_eta} (removed {filtered_out_eta} tracks)"
+            )
+        if max_track_vertex_radius is not None:
+            print(
+                f"  Vertex radius < {max_track_vertex_radius} cm "
+                f"(removed {filtered_out_vertex_radius} tracks)"
+            )
+        if max_track_vertex_abs_z is not None:
+            print(
+                f"  |vertex z| < {max_track_vertex_abs_z} cm "
+                f"(removed {filtered_out_vertex_z} tracks)"
+            )
+        if (
+            min_track_truth_hits is not None
+            or max_track_truth_hits is not None
+        ):
+            msg = "  Truth hit count"
+            if min_track_truth_hits is not None:
+                msg += f" ≥ {min_track_truth_hits}"
+            if max_track_truth_hits is not None:
+                msg += f" ≤ {max_track_truth_hits}"
+            msg += f" (removed {filtered_out_truth_length} tracks)"
+            print(msg)
+
     # Calculate final metrics
     if total_tracks == 0:
         print("No tracks evaluated!")
@@ -971,6 +1140,15 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     # Efficiency distribution
     efficiencies = [r['efficiency'] for r in track_results]
     purities = [r['purity'] for r in track_results]
+    correct_hits_list = [r.get('correct_hits', 0) for r in track_results]
+    predicted_hits_list = [r.get('predicted_hits', 0) for r in track_results]
+    wrong_hits_list = [
+        max(pred - corr, 0)
+        for pred, corr in zip(predicted_hits_list, correct_hits_list)
+    ]
+    track_success_flags = [r.get('track_success', 0) for r in track_results]
+    track_success_total = sum(track_success_flags)
+    track_success_rate = track_success_total / len(track_results) if track_results else 0.0
     
     # Track completion statistics
     completion_ratios = [r['completion_ratio'] for r in track_results]
@@ -1009,6 +1187,10 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     print(f"  Overall Efficiency: {overall_efficiency:.4f} ({total_correct_hits}/{total_expected_hits})")
     print(f"  Overall Purity: {overall_purity:.4f} ({total_correct_hits}/{total_predicted_hits})")
     print(f"  Overall Accuracy: {overall_accuracy:.4f}")
+    print(
+        f"  Track Success (≥ {track_success_min_fraction*100:.0f}% truth hits): "
+        f"{track_success_rate:.4f} ({track_success_total}/{len(track_results)})"
+    )
     print(f"  Mean Efficiency: {np.mean(efficiencies):.4f} ± {np.std(efficiencies):.4f}")
     print(f"  Mean Purity: {np.mean(purities):.4f} ± {np.std(purities):.4f}")
     print(f"  Efficiency Range: [{np.min(efficiencies):.4f}, {np.max(efficiencies):.4f}]")
@@ -1065,25 +1247,35 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     # CRITICAL: Filter tracks based on the pt filter threshold for plotting
     # Only include tracks that actually pass the filter (pt > filter_threshold)
     pt_filter_threshold = particle_filters.get('pt', None)
+    # Track success at 50% and 75% thresholds (fraction of post-seed hits correct)
+    def _success_at(r, frac):
+        eff = r.get('efficiency', 0.0)
+        return 1 if eff >= frac else 0
+
     if pt_filter_threshold is not None:
-        # Only include tracks with pt > filter_threshold
-        track_pts = [r['pt'] for r in track_results if r['pt'] > pt_filter_threshold]
-        efficiencies_by_pt = [r['efficiency'] for r in track_results if r['pt'] > pt_filter_threshold]
         pts_for_plot = [r['pt'] for r in track_results if r['pt'] > pt_filter_threshold]
-        
+        hit_accuracy_by_pt = [r['efficiency'] for r in track_results if r['pt'] > pt_filter_threshold]
+        track_success_by_pt = [r.get('track_success', 0) for r in track_results if r['pt'] > pt_filter_threshold]
+        track_success_50_by_pt = [_success_at(r, 0.5) for r in track_results if r['pt'] > pt_filter_threshold]
+        track_success_75_by_pt = [_success_at(r, 0.75) for r in track_results if r['pt'] > pt_filter_threshold]
+
         # Count how many tracks were filtered out
         filtered_out_count = sum(1 for r in track_results if r['pt'] > 0 and r['pt'] <= pt_filter_threshold)
         if filtered_out_count > 0:
-            print(f"⚠️  Filtered out {filtered_out_count} tracks with pt <= {pt_filter_threshold} from efficiency vs pt plot")
+            print(f"⚠️  Filtered out {filtered_out_count} tracks with pt <= {pt_filter_threshold} from pt-dependent plots")
     else:
         # No pt filter, include all tracks with pt > 0
-        track_pts = [r['pt'] for r in track_results if r['pt'] > 0]
-        efficiencies_by_pt = [r['efficiency'] for r in track_results if r['pt'] > 0]
         pts_for_plot = [r['pt'] for r in track_results if r['pt'] > 0]
-    
-    track_etas = [r['eta'] for r in track_results if r['eta'] != 0]
-    efficiencies_by_eta = [r['efficiency'] for r in track_results if r['eta'] != 0]
+        hit_accuracy_by_pt = [r['efficiency'] for r in track_results if r['pt'] > 0]
+        track_success_by_pt = [r.get('track_success', 0) for r in track_results if r['pt'] > 0]
+        track_success_50_by_pt = [_success_at(r, 0.5) for r in track_results if r['pt'] > 0]
+        track_success_75_by_pt = [_success_at(r, 0.75) for r in track_results if r['pt'] > 0]
+
     etas_for_plot = [r['eta'] for r in track_results if r['eta'] != 0]
+    hit_accuracy_by_eta = [r['efficiency'] for r in track_results if r['eta'] != 0]
+    track_success_by_eta = [r.get('track_success', 0) for r in track_results if r['eta'] != 0]
+    track_success_50_by_eta = [_success_at(r, 0.5) for r in track_results if r['eta'] != 0]
+    track_success_75_by_eta = [_success_at(r, 0.75) for r in track_results if r['eta'] != 0]
     
     # Plot 1: Timing per track
     fig, ax = plt.subplots(figsize=(10, 6))
@@ -1094,35 +1286,35 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
     ax.axhline(y=np.mean(track_times)*1000, color='r', linestyle='--', label=f'Mean: {np.mean(track_times)*1000:.2f} ms')
     ax.legend(fontsize=12)
     plt.tight_layout()
-    plt.savefig(plot_dir / 'timing_per_track.png', dpi=150)
+    plt.savefig(plot_dir / 'timing_per_track.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
     plt.close()
     print(f"Saved timing plot to {plot_dir / 'timing_per_track.png'}")
     
-    # Plot 2: Efficiency vs pt
-    if len(track_pts) > 0:
+    # Plot 2: Hit accuracy vs pt
+    if len(hit_accuracy_by_pt) > 0:
         fig, ax = plt.subplots(figsize=(10, 6))
+        fig.subplots_adjust(top=0.92, right=0.78)
         
         pts_array = np.array(pts_for_plot)
-        efficiencies_array = np.array(efficiencies_by_pt)
+        hit_accuracy_array = np.array(hit_accuracy_by_pt)
         
         # Use logarithmic scale for pt
         # Filter out negative or zero values for log scale
         valid_mask = pts_array > 0
         pts_valid = pts_array[valid_mask]
-        efficiencies_valid = efficiencies_array[valid_mask]
+        hit_accuracy_valid = hit_accuracy_array[valid_mask]
         
-        ax.scatter(pts_valid, efficiencies_valid, alpha=0.5, s=20, label='Individual Tracks')
+        ax.scatter(pts_valid, hit_accuracy_valid, alpha=0.5, s=20)
         tick_size = _get_tick_label_size(ax)
         ax.set_xlabel('Track p$_T$ (GeV/c)', fontsize=tick_size)
-        ax.set_ylabel('Tracking Efficiency', fontsize=tick_size)
+        ax.set_ylabel('Hit Accuracy', fontsize=tick_size)
         ax.set_xscale('log')  # Logarithmic x-axis
         ax.grid(True, alpha=0.3, which='both')  # Show grid for both major and minor ticks
         
-        # Add average efficiency text box
-        avg_eff_pt = np.mean(efficiencies_valid) if len(efficiencies_valid) > 0 else 0.0
-        ax.text(0.02, 0.98, f'Average Efficiency: {avg_eff_pt:.3f}',
-                transform=ax.transAxes, fontsize=tick_size,
-                verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+        avg_eff_pt = np.mean(hit_accuracy_valid) if len(hit_accuracy_valid) > 0 else 0.0
+        ax.text(0.5, 1.02, f'Average Hit Accuracy: {avg_eff_pt:.2f}', transform=ax.transAxes,
+                fontsize=tick_size, ha='center', va='bottom', clip_on=False,
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
         
         # Bin by pt for better visualization using logarithmic bins
         if len(pts_valid) > 10:
@@ -1140,7 +1332,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
             for i in range(len(log_bins)-1):
                 mask = (pts_valid >= log_bins[i]) & (pts_valid < log_bins[i+1])
                 if mask.sum() > 0:
-                    vals = efficiencies_valid[mask]
+                    vals = hit_accuracy_valid[mask]
                     bin_means.append(vals.mean())
                     bin_stds.append(vals.std())
                     bin_centers.append(np.sqrt(log_bins[i] * log_bins[i+1]))
@@ -1150,36 +1342,37 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
                     ax.errorbar(bin_centers, bin_means, yerr=bin_stds, fmt='o-', color='r', linewidth=2, markersize=6, label='Mean ± std')
                 else:
                     ax.plot(bin_centers, bin_means, 'o-', color='r', linewidth=2, markersize=6, label='Mean efficiency')
-                legend = ax.legend(fontsize=tick_size)
+                legend = ax.legend(loc='lower right', fontsize=tick_size)
                 if legend:
                     for text in legend.get_texts():
                         text.set_fontsize(tick_size)
-        plt.tight_layout()
-        plt.savefig(plot_dir / 'efficiency_vs_pt.png', dpi=150)
+        fig.tight_layout(rect=[0, 0, 1, 0.92])
+        plt.savefig(plot_dir / 'hit_accuracy_vs_pt.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.savefig(plot_dir / 'efficiency_vs_pt.png', dpi=150, bbox_inches='tight', pad_inches=0.02)  # legacy filename
         plt.close()
-        print(f"Saved efficiency vs pt plot to {plot_dir / 'efficiency_vs_pt.png'}")
+        print(f"Saved hit accuracy vs pt plot to {plot_dir / 'hit_accuracy_vs_pt.png'}")
     
-    # Plot 3: Efficiency vs eta
-    if len(track_etas) > 0:
+    # Plot 3: Hit accuracy vs eta
+    if len(etas_for_plot) > 0:
         fig, ax = plt.subplots(figsize=(10, 6))
+        fig.subplots_adjust(top=0.92)
         
         etas_array = np.array(etas_for_plot)
-        efficiencies_array = np.array(efficiencies_by_eta)
+        hit_accuracy_eta_array = np.array(hit_accuracy_by_eta)
         
-        ax.scatter(etas_array, efficiencies_array, alpha=0.5, s=20, label='Individual Tracks')
+        ax.scatter(etas_array, hit_accuracy_eta_array, alpha=0.5, s=20)
         tick_size = _get_tick_label_size(ax)
         ax.set_xlabel('Track η', fontsize=tick_size)
-        ax.set_ylabel('Tracking Efficiency', fontsize=tick_size)
+        ax.set_ylabel('Hit Accuracy', fontsize=tick_size)
         ax.grid(True, alpha=0.3)
         
-        # Add average efficiency text box
-        avg_eff_eta = np.mean(efficiencies_array) if len(efficiencies_array) > 0 else 0.0
-        ax.text(0.02, 0.98, f'Average Efficiency: {avg_eff_eta:.3f}',
-                transform=ax.transAxes, fontsize=tick_size,
-                verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+        avg_eff_eta = np.mean(hit_accuracy_eta_array) if len(hit_accuracy_eta_array) > 0 else 0.0
+        ax.text(0.5, 1.02, f'Average Hit Accuracy: {avg_eff_eta:.2f}', transform=ax.transAxes,
+                fontsize=tick_size, ha='center', va='bottom', clip_on=False,
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
         
         # Bin by eta for better visualization
-        if len(etas_for_plot) > 10:
+        if len(etas_array) > 10:
             n_bins = 15  # More bins
             eta_bins = np.linspace(min(etas_array), max(etas_array), n_bins + 1)
             bin_means = []
@@ -1188,7 +1381,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
             for i in range(len(eta_bins)-1):
                 mask = (etas_array >= eta_bins[i]) & (etas_array < eta_bins[i+1])
                 if mask.sum() > 0:
-                    vals = efficiencies_array[mask]
+                    vals = hit_accuracy_eta_array[mask]
                     bin_means.append(vals.mean())
                     bin_stds.append(vals.std())
                     bin_centers.append((eta_bins[i] + eta_bins[i+1]) / 2)
@@ -1197,26 +1390,38 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
                     ax.errorbar(bin_centers, bin_means, yerr=bin_stds, fmt='o-', color='r', linewidth=2, markersize=6, label='Mean ± std')
                 else:
                     ax.plot(bin_centers, bin_means, 'o-', color='r', linewidth=2, markersize=6, label='Mean efficiency')
-                legend = ax.legend(fontsize=tick_size)
+                legend = ax.legend(loc='lower right', fontsize=tick_size)
                 if legend:
                     for text in legend.get_texts():
                         text.set_fontsize(tick_size)
-        plt.tight_layout()
-        plt.savefig(plot_dir / 'efficiency_vs_eta.png', dpi=150)
+        fig.tight_layout(rect=[0, 0, 1, 0.92])
+        plt.savefig(plot_dir / 'hit_accuracy_vs_eta.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.savefig(plot_dir / 'efficiency_vs_eta.png', dpi=150, bbox_inches='tight', pad_inches=0.02)  # legacy filename
         plt.close()
-        print(f"Saved efficiency vs eta plot to {plot_dir / 'efficiency_vs_eta.png'}")
+        print(f"Saved hit accuracy vs eta plot to {plot_dir / 'hit_accuracy_vs_eta.png'}")
     
     # Plot 4: Efficiency vs track length (using expected hits post-seed)
     track_lengths = [r['expected_hits'] for r in track_results if r['expected_hits'] > 0]
-    efficiencies_by_length = [r['efficiency'] for r in track_results if r['expected_hits'] > 0]
+    hit_accuracy_by_length = [r['efficiency'] for r in track_results if r['expected_hits'] > 0]
+    track_success_by_length = [r.get('track_success', 0) for r in track_results if r['expected_hits'] > 0]
+    track_lengths_filtered = [r for r in track_results if r['expected_hits'] > 0]
+    track_success_50_by_length = [_success_at(r, 0.5) for r in track_lengths_filtered]
+    track_success_75_by_length = [_success_at(r, 0.75) for r in track_lengths_filtered]
+
     if len(track_lengths) > 0:
         fig, ax = plt.subplots(figsize=(10, 6))
+        fig.subplots_adjust(top=0.92)
         lengths_array = np.array(track_lengths)
-        efficiencies_length_array = np.array(efficiencies_by_length)
+        efficiencies_length_array = np.array(hit_accuracy_by_length)
         tick_size = _get_tick_label_size(ax)
         ax.set_xlabel('Track Length (truth hits after seed)', fontsize=tick_size)
-        ax.set_ylabel('Tracking Efficiency', fontsize=tick_size)
+        ax.set_ylabel('Hit Accuracy', fontsize=tick_size)
         ax.grid(True, alpha=0.3)
+        
+        avg_eff_length = np.mean(efficiencies_length_array) if len(efficiencies_length_array) > 0 else 0.0
+        ax.text(0.5, 1.02, f'Average Hit Accuracy: {avg_eff_length:.2f}', transform=ax.transAxes,
+                fontsize=tick_size, ha='center', va='bottom', clip_on=False,
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
         
         unique_lengths = np.unique(lengths_array)
         if len(unique_lengths) > 0:
@@ -1233,15 +1438,191 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
                     ax.errorbar(unique_lengths, means, yerr=stds, fmt='o-', color='r', linewidth=2, markersize=6, label='Mean ± std')
                 else:
                     ax.plot(unique_lengths, means, 'o-', color='r', linewidth=2, markersize=6, label='Mean efficiency')
-                legend = ax.legend(fontsize=tick_size)
+                legend = ax.legend(loc='lower right', fontsize=tick_size)
                 if legend:
                     for text in legend.get_texts():
                         text.set_fontsize(tick_size)
-        plt.tight_layout()
-        plt.savefig(plot_dir / 'efficiency_vs_track_length.png', dpi=150)
+        fig.tight_layout(rect=[0, 0, 1, 0.92])
+        plt.savefig(plot_dir / 'hit_accuracy_vs_track_length.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.savefig(plot_dir / 'efficiency_vs_track_length.png', dpi=150, bbox_inches='tight', pad_inches=0.02)  # legacy filename
         plt.close()
-        print(f"Saved efficiency vs track length plot to {plot_dir / 'efficiency_vs_track_length.png'}")
+        print(f"Saved hit accuracy vs track length plot to {plot_dir / 'hit_accuracy_vs_track_length.png'}")
  
+    # Plot 5: Track efficiency vs pt (fraction of tracks with ≥50% and ≥75% correct, binned)
+    if len(track_success_by_pt) > 0:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        fig.subplots_adjust(top=0.92)
+        pts_array = np.array(pts_for_plot)
+        success_50 = np.array(track_success_50_by_pt)
+        success_75 = np.array(track_success_75_by_pt)
+        valid_mask = pts_array > 0
+        pts_valid = pts_array[valid_mask]
+        success_50_valid = success_50[valid_mask]
+        success_75_valid = success_75[valid_mask]
+        # 50% = C1 (orange, upper curve), 75% = C0 (blue, lower curve); lines only, no scatter
+        tick_size = _get_tick_label_size(ax)
+        ax.set_xlabel('Track p$_T$ (GeV/c)', fontsize=tick_size)
+        ax.set_ylabel('Tracking Efficiency', fontsize=tick_size)
+        ax.set_xscale('log')
+        ax.set_ylim(-0.05, 1.05)
+        ax.grid(True, alpha=0.3, which='both')
+        avg_50 = np.mean(success_50_valid) if len(success_50_valid) > 0 else 0.0
+        avg_75 = np.mean(success_75_valid) if len(success_75_valid) > 0 else 0.0
+        ax.text(0.5, 1.02, f'Average efficiency at 50%: {avg_50:.2f} and 75%: {avg_75:.2f}',
+                transform=ax.transAxes, fontsize=tick_size, ha='center', va='bottom',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5), clip_on=False)
+        if len(pts_valid) > 10:
+            n_bins = 20
+            pt_min = np.min(pts_valid)
+            pt_max = np.max(pts_valid)
+            log_bins = np.logspace(np.log10(pt_min), np.log10(pt_max), n_bins + 1)
+            bin_centers = []
+            bin_means_50 = []
+            bin_means_75 = []
+            for i in range(len(log_bins) - 1):
+                mask = (pts_valid >= log_bins[i]) & (pts_valid < log_bins[i + 1])
+                if mask.sum() > 0:
+                    bin_centers.append(np.sqrt(log_bins[i] * log_bins[i + 1]))
+                    bin_means_50.append(success_50_valid[mask].mean())
+                    bin_means_75.append(success_75_valid[mask].mean())
+            if bin_centers:
+                ax.plot(bin_centers, bin_means_50, 'o-', color='C1', linewidth=2, markersize=6, label='≥50% correct')
+                ax.plot(bin_centers, bin_means_75, 's-', color='C0', linewidth=2, markersize=6, label='≥75% correct')
+        legend = ax.legend(loc='lower right', fontsize=tick_size, markerscale=1.8, handletextpad=0.3)
+        if legend:
+            for text in legend.get_texts():
+                text.set_fontsize(tick_size)
+        fig.tight_layout(rect=[0, 0, 1, 0.92])
+        plt.savefig(plot_dir / 'track_efficiency_vs_pt.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.close()
+        print(f"Saved track efficiency vs pt plot to {plot_dir / 'track_efficiency_vs_pt.png'}")
+
+    # Plot 6: Track efficiency vs eta (fraction of tracks with ≥50% and ≥75% correct, binned)
+    if len(track_success_by_eta) > 0:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        fig.subplots_adjust(top=0.92)
+        etas_array = np.array(etas_for_plot)
+        success_50_eta = np.array(track_success_50_by_eta)
+        success_75_eta = np.array(track_success_75_by_eta)
+        # 50% = C1 (orange, upper curve), 75% = C0 (blue, lower curve); lines only, no scatter
+        tick_size = _get_tick_label_size(ax)
+        ax.set_xlabel('Track η', fontsize=tick_size)
+        ax.set_ylabel('Tracking Efficiency', fontsize=tick_size)
+        ax.set_ylim(-0.05, 1.05)
+        ax.grid(True, alpha=0.3)
+        avg_50 = np.mean(success_50_eta) if len(success_50_eta) > 0 else 0.0
+        avg_75 = np.mean(success_75_eta) if len(success_75_eta) > 0 else 0.0
+        ax.text(0.5, 1.02, f'Average efficiency at 50%: {avg_50:.2f} and 75%: {avg_75:.2f}',
+                transform=ax.transAxes, fontsize=tick_size, ha='center', va='bottom',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5), clip_on=False)
+        if len(etas_array) > 10:
+            n_bins = 15
+            eta_bins = np.linspace(min(etas_array), max(etas_array), n_bins + 1)
+            bin_centers = []
+            bin_means_50 = []
+            bin_means_75 = []
+            for i in range(len(eta_bins) - 1):
+                mask = (etas_array >= eta_bins[i]) & (etas_array < eta_bins[i + 1])
+                if mask.sum() > 0:
+                    bin_centers.append((eta_bins[i] + eta_bins[i + 1]) / 2)
+                    bin_means_50.append(success_50_eta[mask].mean())
+                    bin_means_75.append(success_75_eta[mask].mean())
+            if bin_centers:
+                ax.plot(bin_centers, bin_means_50, 'o-', color='C1', linewidth=2, markersize=6, label='≥50% correct')
+                ax.plot(bin_centers, bin_means_75, 's-', color='C0', linewidth=2, markersize=6, label='≥75% correct')
+        legend = ax.legend(loc='lower right', fontsize=tick_size, markerscale=1.8, handletextpad=0.3)
+        if legend:
+            for text in legend.get_texts():
+                text.set_fontsize(tick_size)
+        fig.tight_layout(rect=[0, 0, 1, 0.92])
+        plt.savefig(plot_dir / 'track_efficiency_vs_eta.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.close()
+        print(f"Saved track efficiency vs eta plot to {plot_dir / 'track_efficiency_vs_eta.png'}")
+
+    # Plot 7: Track efficiency vs track length (fraction of tracks with ≥50% and ≥75% correct)
+    if len(track_lengths) > 0 and len(track_success_by_length) > 0:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        fig.subplots_adjust(top=0.92)
+        lengths_array = np.array(track_lengths)
+        success_50_length = np.array(track_success_50_by_length)
+        success_75_length = np.array(track_success_75_by_length)
+        # 50% = C1 (orange, upper curve), 75% = C0 (blue, lower curve); lines only, no scatter
+        tick_size = _get_tick_label_size(ax)
+        ax.set_xlabel('Track Length (truth hits after seed)', fontsize=tick_size)
+        ax.set_ylabel('Tracking Efficiency', fontsize=tick_size)
+        ax.set_ylim(-0.05, 1.05)
+        ax.grid(True, alpha=0.3)
+        avg_50 = np.mean(success_50_length) if len(success_50_length) > 0 else 0.0
+        avg_75 = np.mean(success_75_length) if len(success_75_length) > 0 else 0.0
+        ax.text(0.5, 1.02, f'Average efficiency at 50%: {avg_50:.2f} and 75%: {avg_75:.2f}',
+                transform=ax.transAxes, fontsize=tick_size, ha='center', va='bottom',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5), clip_on=False)
+        unique_lengths = np.unique(lengths_array)
+        if len(unique_lengths) > 0:
+            means_50 = []
+            means_75 = []
+            for length in unique_lengths:
+                mask = lengths_array == length
+                if mask.sum() > 0:
+                    means_50.append(success_50_length[mask].mean())
+                    means_75.append(success_75_length[mask].mean())
+                else:
+                    means_50.append(0.0)
+                    means_75.append(0.0)
+            ax.plot(unique_lengths, means_50, 'o-', color='C1', linewidth=2, markersize=6, label='≥50% correct')
+            ax.plot(unique_lengths, means_75, 's-', color='C0', linewidth=2, markersize=6, label='≥75% correct')
+        legend = ax.legend(loc='lower right', fontsize=tick_size, markerscale=1.8, handletextpad=0.3)
+        if legend:
+            for text in legend.get_texts():
+                text.set_fontsize(tick_size)
+        fig.tight_layout(rect=[0, 0, 1, 0.92])
+        plt.savefig(plot_dir / 'track_efficiency_vs_track_length.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.close()
+        print(f"Saved track efficiency vs track length plot to {plot_dir / 'track_efficiency_vs_track_length.png'}")
+    
+    # Plot 8: Histogram of per-track hit accuracy
+    if efficiencies:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        ax.hist(efficiencies, bins=20, range=(0.0, 1.0), color='steelblue', alpha=0.75)
+        tick_size = _get_tick_label_size(ax)
+        ax.set_xlabel('Per-Track Hit Accuracy', fontsize=tick_size)
+        ax.set_ylabel('Number of Tracks', fontsize=tick_size)
+        ax.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(plot_dir / 'track_hit_accuracy_hist.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.close()
+        print(f"Saved track hit accuracy histogram to {plot_dir / 'track_hit_accuracy_hist.png'}")
+    
+    # Plot 9: Histogram of correct hits per track
+    if correct_hits_list:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        max_correct = max(correct_hits_list)
+        bins = np.arange(0, max_correct + 2) - 0.5  # center bars on integers
+        ax.hist(correct_hits_list, bins=bins, color='seagreen', alpha=0.75)
+        tick_size = _get_tick_label_size(ax)
+        ax.set_xlabel('Number of Correct Hits per Track', fontsize=tick_size)
+        ax.set_ylabel('Number of Tracks', fontsize=tick_size)
+        ax.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(plot_dir / 'track_correct_hits_hist.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.close()
+        print(f"Saved track correct hits histogram to {plot_dir / 'track_correct_hits_hist.png'}")
+    
+    # Plot 10: Histogram of wrong hits per track
+    if wrong_hits_list:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        max_wrong = max(wrong_hits_list)
+        bins = np.arange(0, max_wrong + 2) - 0.5
+        ax.hist(wrong_hits_list, bins=bins, color='indianred', alpha=0.75)
+        tick_size = _get_tick_label_size(ax)
+        ax.set_xlabel('Number of Wrong Hits per Track', fontsize=tick_size)
+        ax.set_ylabel('Number of Tracks', fontsize=tick_size)
+        ax.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(plot_dir / 'track_wrong_hits_hist.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
+        plt.close()
+        print(f"Saved track wrong hits histogram to {plot_dir / 'track_wrong_hits_hist.png'}")
+    
     # Plot 5: Action selection histogram
     if action_counts is not None and action_counts.sum() > 0:
         fig, ax = plt.subplots(figsize=(10, 6))
@@ -1254,7 +1635,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
         ax.set_yscale('log')
         ax.grid(axis='y', alpha=0.3)
         plt.tight_layout()
-        plt.savefig(plot_dir / 'action_histogram.png', dpi=150)
+        plt.savefig(plot_dir / 'action_histogram.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
         plt.close()
         print(f"Saved action histogram to {plot_dir / 'action_histogram.png'}")
 
@@ -1275,7 +1656,7 @@ def evaluate_model(model_path: str, config_path: str = None, test_data_dir: str 
             ax.set_yticks(np.arange(num_actions))
             plt.colorbar(im, ax=ax)
             plt.tight_layout()
-            plt.savefig(plot_dir / 'action_confusion_matrix.png', dpi=150)
+            plt.savefig(plot_dir / 'action_confusion_matrix.png', dpi=150, bbox_inches='tight', pad_inches=0.02)
             plt.close()
             print(f"Saved action confusion matrix to {plot_dir / 'action_confusion_matrix.png'}")
     
@@ -1368,6 +1749,12 @@ if __name__ == "__main__":
         action='store_true',
         help='Render efficiency plots with mean ± std error bars instead of just mean curves.'
     )
+    parser.add_argument(
+        '--max_tracks',
+        type=int,
+        default=None,
+        help='Stop after evaluating this many tracks (for quick testing). Default 1000. Example: --max_tracks 100'
+    )
     args = parser.parse_args()
     
     evaluate_model(
@@ -1376,4 +1763,5 @@ if __name__ == "__main__":
         args.test_data_dir,
         args.output_dir,
         use_error_bars=args.use_error_bars,
+        max_tracks=args.max_tracks,
     )
